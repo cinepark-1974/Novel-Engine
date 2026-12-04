@@ -159,6 +159,15 @@ from typing import Optional, List
 #   4. 사이드바에 '다음 할 일' 한 줄 + 본편 n/12 표시.
 #   ★ 읽기 전용 기능. Unit 본문·설계안은 수정하지 않는다(규칙 7). ★
 #
+# v3.18.1 (2026-12-04) — Closing Signature 위치 검사 오탐 수정 (버그 수정)
+#   [실제 사고] 《폭설 산장의 네 여자》 설계안은 '**Closing Signature:** "문장"'
+#   형태로 굵게 표기되어 있었다. check_closing_signature_position()이
+#   별표만 벗기고 따옴표를 남겨, 원고에 문장이 정확히 있어도 '못 찾음'으로
+#   판정하거나 위치를 잘못 계산했다.
+#   1. 시그니처 앞뒤의 곧은/둥근 따옴표(" ' “ ” ‘ ’)를 벗긴 뒤 검색.
+#   2. NOVEL_ENGINE_VERSION_TAG가 v3.17.0에 머물던 표시 누락도 함께 갱신.
+#   ★ 진단 로직만 수정. 본문은 건드리지 않는다(규칙 7). ★
+#
 # © 2026 BLUE JEANS PICTURES. All rights reserved.
 # ─────────────────────────────────────────────────────────────
 
@@ -1588,6 +1597,9 @@ def check_closing_signature_position(unit_no: int, text: str, blueprints_text: s
     if not m:
         return []
     sig = m.group(1).strip().strip("*").strip()
+    # v3.18.1 — 설계안이 '**Closing Signature:** "문장"' 처럼 굵게 표기되면
+    # 앞뒤 따옴표가 지문에 섞여 원고에서 영영 못 찾는 오탐이 났다.
+    sig = sig.strip("\"'\u201c\u201d\u2018\u2019 ").strip()
     if len(sig) < 8:
         return []
 

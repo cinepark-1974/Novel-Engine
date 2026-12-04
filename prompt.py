@@ -3,6 +3,9 @@
 # prompt.py — v3.0 Full Upgrade
 # 2026-04-24
 #
+# v3.18.1 (2026-12-04) — Closing Signature 따옴표 오탐 수정 (버그 수정):
+#   신규 M 모듈 없음. 룰 본문 변경 없음. main.py 진단 함수만 수정.
+#
 # v3.18.0 (2026-12-04) — 진행 현황 · 다음 할 일 UI (룰셋 변경 없음):
 #   신규 M 모듈 없음. 집필 룰(M1~M21) 본문은 한 글자도 바꾸지 않았다.
 #   progress_tracker.py 신설 + main.py에 진행 대시보드·Unit 자동 선택 연결.
@@ -4283,9 +4286,9 @@ Punch 규칙: {r['punch_rule']}
 #              구분해 '해야 하는 순서'와 '필요할 때 쓰는 도구'를 갈랐다.
 #            ③ Chapter 1 4단계 진행 표시 추가 (✅/⬜ 체크라인).
 #            ④ STEP 2·3·4·5·6 헤더에 실행 순서 한 줄 안내 추가.
-NOVEL_ENGINE_VERSION = "v3.18.0"
+NOVEL_ENGINE_VERSION = "v3.18.1"
 NOVEL_ENGINE_BUILD_DATE = "2026-12-04"
-NOVEL_ENGINE_VERSION_TAG = "v3.17.0 / 2026-08-22 / M21 AI-TELL 스캐너(대명사·파편·연속종결) + M1 집필 예방"
+NOVEL_ENGINE_VERSION_TAG = "v3.18.1 / 2026-12-04 / 진행 현황·다음 할 일 UI + Closing Signature 따옴표 오탐 수정"
 
 def get_novel_engine_version_info() -> str:
     """Novel Engine v3.0 메타 정보."""

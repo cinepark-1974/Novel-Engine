@@ -141,6 +141,24 @@ from typing import Optional, List
 #      Chapter 1 병합 / Unit 생성 / 점검 A 재검사 3경로에 연결.
 #      ★ 진단만 하고 본문은 자르지 않는다(규칙 7). ★
 #
+# v3.17.0 (2026-08-22) — M21 AI-TELL SCANNER (상세는 prompt.py 헤더)
+#
+# v3.18.0 (2026-12-04) — 진행 현황 · 다음 할 일 UI (엔진 룰 변경 없음)
+#   [실제 사고] 《폭설 산장의 네 여자》 저장 JSON(UNIT 01~03 완료)을 불러온
+#   작가가 다음에 무엇을 눌러야 할지 알 수 없었다. STEP 5 Unit 선택이
+#   항상 UNIT 01로 돌아가고, 진행 상태가 한 화면에 모이지 않았다.
+#   1. progress_tracker.py 신설 — compute_progress() / default_unit_selection().
+#      Streamlit 비의존 순수 함수라 실제 JSON으로 단독 테스트 가능.
+#      Unit 조회는 _normalize_keys() 통과 (사고 패턴 A — 정수/문자열 키).
+#   2. 상단 '🧭 진행 현황 · 다음 할 일' 박스 — STEP 1~7 상태, Unit 01~13
+#      완료 격자(👉 다음 Unit 표시), 다음에 누를 버튼 안내, 중간 공백 경고,
+#      [STEP 5에서 UNIT n 선택하기] 바로가기 버튼.
+#   3. STEP 5 Unit 선택 상자 — key='step5_selected_unit', 기본값을 다음에
+#      쓸 Unit으로. 항목마다 ✅/⬜ 표시. 프로젝트 불러오기 시 다시 맞춘다.
+#      위젯 생성 전에만 값 대입 (v3.16.4 교훈 준수).
+#   4. 사이드바에 '다음 할 일' 한 줄 + 본편 n/12 표시.
+#   ★ 읽기 전용 기능. Unit 본문·설계안은 수정하지 않는다(규칙 7). ★
+#
 # © 2026 BLUE JEANS PICTURES. All rights reserved.
 # ─────────────────────────────────────────────────────────────
 
@@ -254,6 +272,20 @@ except ImportError:
     def collect_pending_items(d): return []
     def extract_idea_fields(d, c, **kw): return {"_error": "idea_extractor 미로드"}
     IDEA_EXTRACTOR_VERSION = "미로드"
+
+# v3.18.0 진행 현황 · 다음 할 일 계산기 (순수 함수, Streamlit 비의존)
+try:
+    from progress_tracker import (
+        compute_progress,
+        default_unit_selection,
+        UNIT_KEYS as PROGRESS_UNIT_KEYS,
+    )
+    _PROGRESS_TRACKER_AVAILABLE = True
+except ImportError:
+    _PROGRESS_TRACKER_AVAILABLE = False
+    def compute_progress(state): return {}
+    def default_unit_selection(state): return "01"
+    PROGRESS_UNIT_KEYS = [f"{i:02d}" for i in range(1, 13)]
 
 # ─────────────────────────────────────
 # CONFIG
@@ -825,6 +857,10 @@ def restore_project_snapshot(payload: dict) -> tuple:
                 continue
         st.session_state[k] = v
         restored += 1
+
+    # v3.18.0 — 불러온 작품의 '다음 Unit'으로 STEP 5 선택을 다시 맞춘다.
+    # (기존: 불러와도 선택 상자가 UNIT 01에 머물러 어디서 이어갈지 안 보였다)
+    st.session_state.pop("step5_selected_unit", None)
 
     msg = f"{restored}개 항목 복원"
     if skipped:
@@ -2517,6 +2553,13 @@ with st.sidebar:
     st.caption(f"Build {NOVEL_ENGINE_BUILD_DATE}")
     st.caption(f"분석 {DEFAULT_MODEL} · 집필 {MODEL_OPUS}")
 
+    # v3.18.0 — 다음 할 일 한 줄
+    _sb_prog = compute_progress(dict(st.session_state)) if _PROGRESS_TRACKER_AVAILABLE else {}
+    if _sb_prog.get("next_title"):
+        st.markdown("---")
+        st.markdown(f"**🧭 다음 할 일**  \n{_sb_prog['next_title']}")
+        st.caption(f"본편 Unit {_sb_prog.get('units_done', 0)}/12 완료")
+
     # v3.4 작업 현황 + 저장 상기
     _sb_units = count_written_units()
     if _sb_units:
@@ -2677,6 +2720,45 @@ with st.expander(
             else:
                 st.info("이미 불러온 파일입니다. 다른 파일을 선택하면 다시 불러올 수 있습니다.")
         st.caption("불러오면 현재 작업 내용은 덮어써집니다. 필요하면 먼저 저장하세요.")
+
+# ─────────────────────────────────────
+# v3.18.0 진행 현황 · 다음 할 일
+# 저장 JSON을 불러온 직후 "어디까지 했고 무엇을 눌러야 하는지"를
+# 화면 맨 위에서 바로 보이게 한다. 읽기 전용 — 본문은 건드리지 않는다.
+# ─────────────────────────────────────
+_prog = compute_progress(dict(st.session_state)) if _PROGRESS_TRACKER_AVAILABLE else {}
+if _prog and _has_work:
+    _icon = {"done": "✅", "partial": "🟡", "todo": "⬜", "skip": "➖"}
+    with st.container(border=True):
+        st.markdown("#### 🧭 진행 현황 · 다음 할 일")
+        st.markdown(
+            '<div class="small-meta">'
+            + "  ·  ".join(f"{_icon.get(stt, '⬜')} STEP {n} {nm}" for n, nm, stt in _prog["steps"])
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+        _u = _prog["units"]
+        _cells = []
+        for _k in PROGRESS_UNIT_KEYS:
+            if _u.get(_k):
+                _cells.append(f"✅ {_k}")
+            elif _k == _prog.get("next_unit"):
+                _cells.append(f"👉 **{_k}**")
+            else:
+                _cells.append(f"⬜ {_k}")
+        _cells.append(("✅" if _u.get("13") else "➖") + " 13(에필로그·선택)")
+        st.markdown("**Unit 원고** — " + "  ".join(_cells))
+        st.info(f"**다음: {_prog['next_title']}**\n\n{_prog['next_detail']}")
+        for _n in _prog.get("notes", []):
+            st.warning(_n)
+        _nu = _prog.get("next_unit")
+        if _prog.get("next_step") == 5 and _nu:
+            if st.session_state.get("step5_selected_unit") != _nu:
+                if st.button(f"👉 STEP 5에서 UNIT {_nu} 선택하기", key="goto_next_unit_btn"):
+                    st.session_state["step5_selected_unit"] = _nu
+                    st.rerun()
+            else:
+                st.caption(f"STEP 5에 UNIT {_nu}이(가) 선택되어 있습니다. 아래로 내려가 5-1 버튼을 누르세요.")
 
 # ─────────────────────────────────────
 # v3.1 STEP 0 · 시나리오 업로드 (선택)
@@ -3586,10 +3668,21 @@ if st.session_state.get("metric_watchlist_on") and st.session_state.get("metric_
 
 
 unit_options = [f"{i:02d}" for i in range(1, 13)] + ["13"]
+# v3.18.0 — 선택 상자의 기본값을 '다음에 쓸 Unit'으로. 각 항목에 완료 표시.
+# 위젯 생성 전에만 초기값을 대입한다 (v3.16.4 StreamlitAPIException 교훈).
+if st.session_state.get("step5_selected_unit") not in unit_options:
+    st.session_state["step5_selected_unit"] = default_unit_selection(dict(st.session_state))
+_u_done = {
+    k: bool((st.session_state["unit_drafts"].get(k) or "").strip()) for k in unit_options
+}
 selected_unit = st.selectbox(
     "작업할 Unit 선택",
     unit_options,
-    format_func=lambda x: "UNIT 13 · 에필로그" if x == "13" else f"UNIT {x}",
+    key="step5_selected_unit",
+    format_func=lambda x: (
+        ("✅ " if _u_done.get(x) else "⬜ ")
+        + ("UNIT 13 · 에필로그 (선택)" if x == "13" else f"UNIT {x}")
+    ),
 )
 
 # ─── Chapter 1 다단계 생성 시스템 ───

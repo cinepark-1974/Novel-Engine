@@ -168,6 +168,29 @@ from typing import Optional, List
 #   2. NOVEL_ENGINE_VERSION_TAG가 v3.17.0에 머물던 표시 누락도 함께 갱신.
 #   ★ 진단 로직만 수정. 본문은 건드리지 않는다(규칙 7). ★
 #
+# v3.18.2 (2026-12-09) — Unit 이어쓰기 잘림 + 자동 재생성 비교 (버그 수정)
+#   [실제 사고] 《11号車》 STEP 5 UNIT 04 생성 시
+#     ① '응답이 최대 길이(6,000 토큰)에 도달해 끝부분이 잘렸습니다' 경고.
+#        1차 원고가 최소 분량(6,500자)에 못 미치면 generate_or_expand_unit()이
+#        이어쓰기를 호출하는데, 그 상한이 MAX_TOKENS_MID(6,000)였다.
+#        게다가 이어쓰기 지시가 '전체 결과가 최소 N자'라서 모델이 이어쓰기분만으로
+#        8,000자를 새로 쓰려다 상한에 걸렸다.
+#     ② 'BJND Scene Enforcer 발동 → 재생성본이 개선되지 않음, 1차 생성본 유지'.
+#        비교 기준이 critical/high 위반 '개수'뿐이라, 개수가 같으면 다른 위반을
+#        줄였어도 무조건 1차본을 남겼다. AUTO_REGEN_MAX_RETRIES=2(v3.15)인데
+#        실제 코드는 재생성을 1회만 돌리고 있었다.
+#   1. 이어쓰기 호출 상한 MAX_TOKENS_MID(6,000) → MAX_TOKENS_LONG(16,000).
+#   2. prompt.py build_expand_incomplete_unit_prompt — 이어 쓸 분량을 숫자로 명시.
+#   3. rank_unit_candidate() 신설 — 후보 원고 순위 5단계 비교
+#      (미완성 여부 → 치명 → 높음 → 전체 위반 수 → 초과 정도).
+#      잘린 원고는 위반이 적어 보여도 항상 뒤로 밀린다.
+#   4. 자동 재생성을 AUTO_REGEN_MAX_RETRIES만큼 실제로 반복. 매번 최선본과 비교해
+#      나은 쪽만 남기고, 화면에 비교 근거(치명/높음/전체 위반/분량)를 표시.
+#   5. .streamlit/config.toml fileWatcherType = "poll" — Cloud 로그의
+#      inotify 한도 초과 경고(앱 동작과 무관한 잡음) 제거.
+#   [검증] 11号車 JSON UNIT 01~03으로 순위 계산 확인, 잘린 원고가 뒤로 밀리는 것 확인.
+#   ★ 진단·생성 경로만 수정. 저장된 본문은 건드리지 않는다(규칙 7). ★
+#
 # © 2026 BLUE JEANS PICTURES. All rights reserved.
 # ─────────────────────────────────────────────────────────────
 
@@ -2517,6 +2540,44 @@ def run_with_status(start_message: str, done_message: str, fn):
             return None
 
 
+def rank_unit_candidate(text: str, unit_no: int) -> dict:
+    """v3.18.2 — 자동 재생성 후보 원고의 순위 점수를 계산한다. (진단 전용)
+
+    예전에는 critical/high 위반 '개수'만 비교해서, 개수가 같으면 무조건
+    1차 생성본을 유지했다. 실제 사고(11号車 UNIT 04): 재생성본이 medium 위반을
+    여러 개 줄였어도 '있었다'(high) 1건이 그대로라 '개선되지 않음'으로 판정됐다.
+
+    비교 순서 (작을수록 좋음):
+      ① 미완성(분량 미달·문장 중간 끊김) 여부 — 잘린 원고는 가장 나쁘다
+      ② critical 위반 수  ③ high 위반 수
+      ④ 전체 위반 수      ⑤ 임계치 초과 정도 합계
+    ★ 본문은 읽기만 한다. 수정하지 않는다(규칙 7). ★
+    """
+    body = parse_chapter_title(text)[1] or text
+    qr = analyze_unit_quality(body)
+    vio = qr.get("violations", {}) or {}
+    n_crit = sum(1 for v in vio.values() if v.get("severity") == "critical")
+    n_high = sum(1 for v in vio.values() if v.get("severity") == "high")
+    excess = 0.0
+    for v in vio.values():
+        try:
+            c = float(v.get("count", 0))
+            t = float(v.get("threshold", 0))
+            excess += max(c - t, 0) / max(t, 1.0)
+        except (TypeError, ValueError):
+            pass
+    incomplete = bool(is_incomplete_text(body, unit_no) or looks_truncated(body))
+    return {
+        "qr": qr,
+        "rank": (int(incomplete), n_crit, n_high, len(vio), round(excess, 3)),
+        "incomplete": incomplete,
+        "summary": (
+            f"{'미완성 · ' if incomplete else ''}"
+            f"치명 {n_crit} · 높음 {n_high} · 전체 위반 {len(vio)}건 · {len(body):,}자"
+        ),
+    }
+
+
 def generate_or_expand_unit(unit_no: int, prompt: str) -> str:
     result = llm_call(prompt, max_tokens=MAX_TOKENS_LONG, use_opus=True)
     result = ensure_final_ending(result, unit_no)
@@ -2528,7 +2589,10 @@ def generate_or_expand_unit(unit_no: int, prompt: str) -> str:
             target_length=UNIT_TARGET_LENGTHS.get(unit_no, 8000),
             min_length=UNIT_MIN_LENGTHS.get(unit_no, 6000),
         )
-        extra = llm_call(expand_prompt, max_tokens=MAX_TOKENS_MID, use_opus=True)
+        # v3.18.2 — 이어쓰기 상한 6,000 → 16,000 토큰.
+        # 실제 사고(11号車 UNIT 04): 이어쓰기 응답이 6,000 토큰에서 잘려
+        # '끝부분이 잘렸습니다' 경고와 함께 문장 중간에서 끝났다.
+        extra = llm_call(expand_prompt, max_tokens=MAX_TOKENS_LONG, use_opus=True)
         result = (result.rstrip() + "\n\n" + extra.strip()).strip()
         result = ensure_final_ending(result, unit_no)
 
@@ -4024,20 +4088,25 @@ else:
                     first_result = generate_or_expand_unit(unit_no, prompt)
 
                     # v3.0 M1: 1차 결과 BJND 검증
+                    # v3.18.2 — AUTO_REGEN_MAX_RETRIES(2)만큼 실제로 반복하고,
+                    #   매번 지금까지의 최선본과 비교해 더 나은 쪽을 남긴다.
+                    #   비교는 rank_unit_candidate()의 5단계 순위로 한다.
                     if first_result:
-                        check_body = parse_chapter_title(first_result)[1] or first_result
-                        qr_first = analyze_unit_quality(check_body)
+                        best_result = first_result
+                        best = rank_unit_candidate(first_result, unit_no)
+                        qr_first = best["qr"]
 
-                        # 재생성 트리거 조건 확인
                         if qr_first.get("should_regenerate") and AUTO_REGEN_MAX_RETRIES > 0:
                             st.info(
                                 f"⚡ BJND Scene Enforcer 발동: 임계치 초과 감지. "
                                 f"자동 재생성 시도 중... "
                                 f"(위반: {', '.join(qr_first.get('violations', {}).keys())})"
                             )
-                            # 위반 지표를 힌트로 구성
-                            retry_hint = build_retry_hint(qr_first.get("violations", {}))
-                            # 2차 재생성 (retry_hint 주입)
+                        for _attempt in range(1, AUTO_REGEN_MAX_RETRIES + 1):
+                            if not best["qr"].get("should_regenerate"):
+                                break
+                            # 위반 지표를 힌트로 구성 (현재 최선본 기준)
+                            retry_hint = build_retry_hint(best["qr"].get("violations", {}))
                             retry_prompt = build_unit_draft_prompt(
                                 unit_no=unit_no,
                                 working_title=working_title,
@@ -4065,22 +4134,21 @@ else:
                                 continuity_ledger=gather_continuity_ledger(unit_no),
                             )
                             retry_result = generate_or_expand_unit(unit_no, retry_prompt)
-
-                            if retry_result:
-                                # 2차 결과가 더 좋으면 교체, 아니면 1차 유지
-                                retry_body = parse_chapter_title(retry_result)[1] or retry_result
-                                qr_retry = analyze_unit_quality(retry_body)
-                                # severity high 이상 위반 수 비교
-                                def count_serious(qr):
-                                    return sum(
-                                        1 for v in qr.get("violations", {}).values()
-                                        if v.get("severity") in ("critical", "high")
-                                    )
-                                if count_serious(qr_retry) < count_serious(qr_first):
-                                    st.success("✅ 재생성본이 더 좋습니다. 재생성본으로 교체.")
-                                    return retry_result
-                                else:
-                                    st.warning("⚠️ 재생성본이 개선되지 않음. 1차 생성본 유지.")
+                            if not retry_result:
+                                continue
+                            cand = rank_unit_candidate(retry_result, unit_no)
+                            if cand["rank"] < best["rank"]:
+                                st.success(
+                                    f"✅ 재생성 {_attempt}차본이 더 좋습니다. 교체합니다. "
+                                    f"(이전: {best['summary']} → 재생성: {cand['summary']})"
+                                )
+                                best_result, best = retry_result, cand
+                            else:
+                                st.warning(
+                                    f"⚠️ 재생성 {_attempt}차본이 개선되지 않아 기존 원고를 유지합니다. "
+                                    f"(기존: {best['summary']} / 재생성: {cand['summary']})"
+                                )
+                        return best_result
                     return first_result
 
                 done_msg = f"UNIT {unit_no:02d} 원고 생성이 완료되었습니다."

@@ -3,6 +3,12 @@
 # prompt.py — v3.0 Full Upgrade
 # 2026-04-24
 #
+# v3.18.2 (2026-12-09) — Unit 이어쓰기 잘림 수정 + 자동 재생성 비교 개선 (버그 수정):
+#   신규 M 모듈 없음. 집필 룰(M1~M21) 본문 변경 없음.
+#   build_expand_incomplete_unit_prompt — 현재 분량과 '이어 쓸 분량'을 숫자로
+#   명시하고, 이어쓰기분만으로 목표 분량 전체를 새로 쓰지 말라고 지시.
+#   완결된 문장으로 끝내라는 요구 추가. (상세는 main.py 헤더 v3.18.2 항목 참조)
+#
 # v3.18.1 (2026-12-04) — Closing Signature 따옴표 오탐 수정 (버그 수정):
 #   신규 M 모듈 없음. 룰 본문 변경 없음. main.py 진단 함수만 수정.
 #
@@ -3213,13 +3219,22 @@ Punch 규칙: {r['punch_rule']}
 
 def build_expand_incomplete_unit_prompt(unit_no,current_text,target_length,min_length):
     fr = "마지막 줄에 '끝.' 출력." if unit_no in (12,13) else "'끝.' 붙이지 않는다."
+    # v3.18.2 — 이어쓸 분량을 숫자로 명시한다.
+    # 예전 지시("전체 결과가 최소 N자")는 모델이 이어쓰기분만으로 N자를 채우려 해
+    # 응답이 토큰 상한에 걸려 잘리는 원인이 됐다.
+    cur_len = len((current_text or "").strip())
+    need_min = max(min_length - cur_len, 800)
+    need_target = max(target_length - cur_len, need_min + 500)
     return f"""다음 UNIT 원고는 분량이 부족하거나 끝맺음이 미완성이다.
 기존 텍스트를 반복하지 말고 바로 이어서 장면을 확장하고 마무리를 완성하라.
 
 요구사항:
 - 톤, 시점, 흐름 유지. 요약문 건너뛰기 금지.
-- 전체 결과가 최소 {min_length}자 이상, 가능하면 {target_length}자 내외
+- 현재 원고는 약 {cur_len}자다. 이어 쓸 분량은 약 {need_min}~{need_target}자다.
+  (이어쓰기분만으로 {target_length}자를 새로 쓰지 말 것. 합쳐서 {min_length}자 이상, {target_length}자 내외가 목표다.)
+- 현재 원고가 문장 중간에서 끊겼다면 그 문장을 자연스럽게 이어 완성하는 것부터 시작할 것
 - 서문 없이 바로 이어서 쓸 것
+- 반드시 완결된 문장으로 끝낼 것
 - {fr}
 
 [현재 원고]
@@ -4286,9 +4301,9 @@ Punch 규칙: {r['punch_rule']}
 #              구분해 '해야 하는 순서'와 '필요할 때 쓰는 도구'를 갈랐다.
 #            ③ Chapter 1 4단계 진행 표시 추가 (✅/⬜ 체크라인).
 #            ④ STEP 2·3·4·5·6 헤더에 실행 순서 한 줄 안내 추가.
-NOVEL_ENGINE_VERSION = "v3.18.1"
-NOVEL_ENGINE_BUILD_DATE = "2026-12-04"
-NOVEL_ENGINE_VERSION_TAG = "v3.18.1 / 2026-12-04 / 진행 현황·다음 할 일 UI + Closing Signature 따옴표 오탐 수정"
+NOVEL_ENGINE_VERSION = "v3.18.2"
+NOVEL_ENGINE_BUILD_DATE = "2026-12-09"
+NOVEL_ENGINE_VERSION_TAG = "v3.18.2 / 2026-12-09 / Unit 이어쓰기 잘림 수정 + 자동 재생성 비교 개선"
 
 def get_novel_engine_version_info() -> str:
     """Novel Engine v3.0 메타 정보."""

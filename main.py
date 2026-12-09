@@ -230,6 +230,27 @@ from typing import Optional, List
 #     ③ 같은 단계 2회 끊김 → 일시정지 → '현재 원고로 마치기'로 마무리 확인.
 #   ★ 실행 구조만 바꿨다. 본문은 건드리지 않는다(규칙 7). ★
 #
+# v3.19.1 (2026-12-09) — AI 호출 백그라운드 실행 (버그 수정)
+#   [실제 사고] 《11号車》 UNIT 06 — v3.19.0에서도 '본문 집필' 1회 호출 도중 연결이
+#   두 번 끊겨 안전장치로 멈췄다. 호출이 화면 스크립트 안에서 돌았으므로, 브라우저가
+#   재접속(휴대폰 화면 잠금·앱 전환·네트워크 흔들림)할 때 Streamlit이 스크립트를
+#   다시 시작하며 진행 중 호출의 결과를 버렸고, 같은 호출을 처음부터 다시 했다.
+#   1. bg_llm_call() 신설 — 5-1의 집필·이어쓰기 호출을 별도 스레드에서 스트리밍으로
+#      실행. 결과는 서버 메모리 기록부(_bg_call_registry, st.cache_resource)에 둔다.
+#   2. 화면은 '받은 글자 수 · 경과 시간'을 1.5초마다 갱신하며 기다린다
+#      (데이터가 계속 오가므로 유휴 끊김도 줄어든다).
+#   3. 재접속하면 새 호출을 만들지 않고 진행 중인 같은 호출에 다시 붙는다.
+#      → 끊김이 생겨도 API 호출은 1번, 크레딧 중복 소모 없음.
+#   4. 일시정지 기준을 '새 호출이 2번 시작되고도 못 끝남'(서버 재시작 등)으로 좁혔다.
+#      API 오류면 오류 내용을 일시정지 안내에 표시. 오래된 기록은 3시간 뒤 정리.
+#   5. 응답이 출력 한도에 닿은 단계가 있으면 결과 요약에 표시.
+#   [실행 시간] 호출 수·토큰 한도는 v3.19.0과 동일. 대기 화면 갱신(1.5초)만 추가돼
+#     실행 시간 증가 없음.
+#   [검증] ① AppTest(오프라인)로 11号車 JSON 정상 흐름 완료, 진행 현황 'UNIT 05'.
+#     ② 느린 가짜 API로 대기 중 강제 중단(재접속 재현) → 다시 실행 시 같은 호출에
+#        재부착, 총 API 호출 1회·시작 횟수 1 확인.
+#   ★ 실행 구조만 바꿨다. 본문은 건드리지 않는다(규칙 7). ★
+#
 # © 2026 BLUE JEANS PICTURES. All rights reserved.
 # ─────────────────────────────────────────────────────────────
 
@@ -3846,6 +3867,115 @@ selected_unit = st.selectbox(
     ),
 )
 
+# ─── v3.19.1 · 백그라운드 API 호출 (화면 연결과 분리) ───
+# [실제 사고] 《11号車》 UNIT 06 — v3.19.0에서도 '본문 집필' 1회 호출 중
+# 연결이 두 번 끊겼다. 호출이 화면 스크립트 안에서 돌았기 때문에, 휴대폰 화면 잠금·
+# 앱 전환·네트워크 흔들림으로 브라우저가 재접속하면 Streamlit이 스크립트를 다시
+# 시작하면서 진행 중이던 호출 결과를 버렸다. 그 뒤 같은 호출을 처음부터 다시 했다.
+# 해결: 호출을 별도 스레드에서 돌리고 결과를 서버 메모리(_bg_call_registry)에 둔다.
+# 화면은 진행 글자 수를 1.5초마다 갱신하며 기다리기만 한다(연결 유지 효과).
+# 재접속해도 호출은 계속 돌고, 다음 화면이 같은 호출의 결과를 받아 간다.
+import threading as _threading
+import time as _time
+import uuid as _uuid
+
+
+@st.cache_resource
+def _bg_call_registry() -> dict:
+    """서버 프로세스 전체에서 공유되는 호출 기록부. (재실행·재접속에도 유지)"""
+    return {}
+
+
+def _bg_prune(reg: dict, max_age: int = 3 * 3600):
+    """주인 없이 남은 오래된 호출 기록을 치운다 (브라우저를 아예 닫은 경우)."""
+    now = _time.time()
+    for k in [k for k, v in list(reg.items()) if v.get("done") and now - v.get("t0", now) > max_age]:
+        reg.pop(k, None)
+
+
+def _bg_stream_worker(entry: dict, prompt: str, max_tokens: int, use_opus: bool):
+    """별도 스레드에서 스트리밍 호출. st.* 를 쓰지 않는다."""
+    try:
+        client = get_client()
+        if client is None:
+            entry["text"] = (
+                "[오프라인 미리보기 모드]\n\n"
+                "ANTHROPIC_API_KEY가 설정되지 않았거나 anthropic 패키지가 설치되지 않았습니다.\n\n"
+                + prompt[:4000]
+            )
+            entry["done"] = True
+            return
+        model = MODEL_OPUS if use_opus else DEFAULT_MODEL
+        parts = []
+        with client.messages.stream(
+            model=model,
+            max_tokens=max_tokens,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": prompt}],
+        ) as stream:
+            for chunk in stream.text_stream:
+                parts.append(chunk)
+                entry["chars"] += len(chunk)
+            final = stream.get_final_message()
+            entry["stop_reason"] = getattr(final, "stop_reason", "") or ""
+            joined = "".join(parts).strip()
+            entry["text"] = joined if joined else response_text(final)
+    except Exception as e:  # 오류도 기록만 하고 화면 쪽에서 처리
+        entry["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        entry["done"] = True
+
+
+def bg_llm_call(job: dict, prompt_fn, max_tokens: int, use_opus: bool, label: str) -> Optional[str]:
+    """job에 묶인 백그라운드 호출을 시작하거나, 이미 돌고 있으면 이어서 기다린다.
+
+    Returns: 완료된 텍스트. 오류면 RuntimeError.
+    호출이 새로 시작될 때만 job['starts']를 센다 (재접속 대기는 세지 않는다).
+    """
+    reg = _bg_call_registry()
+    _bg_prune(reg)
+    stage_key = f"{job['phase']}-{job['attempt']}"
+    call_id = job.get("call_id")
+    entry = reg.get(call_id) if call_id else None
+    if entry is None:
+        # 새 호출 시작 (서버가 재시작돼 기록이 사라진 경우도 여기로 온다)
+        starts = job.setdefault("starts", {})
+        if starts.get(stage_key, 0) >= 1:
+            job["resumed"] = True
+        starts[stage_key] = starts.get(stage_key, 0) + 1
+        call_id = _uuid.uuid4().hex
+        entry = {"done": False, "chars": 0, "text": "", "stop_reason": "",
+                 "error": "", "t0": _time.time()}
+        reg[call_id] = entry
+        job["call_id"] = call_id
+        _threading.Thread(
+            target=_bg_stream_worker,
+            args=(entry, prompt_fn(), max_tokens, use_opus),
+            daemon=True,
+        ).start()
+    else:
+        job["reattached"] = True
+
+    ph = st.empty()
+    while not entry["done"]:
+        el = int(_time.time() - entry["t0"])
+        ph.info(
+            f"⏳ {label} — AI가 쓰는 중 · 받은 글자 {entry['chars']:,}자 · 경과 {el // 60}분 {el % 60:02d}초  \n"
+            "화면이 잠기거나 연결이 잠깐 끊겨도 서버에서 계속 씁니다. 다시 열면 이어서 받습니다."
+        )
+        _time.sleep(1.5)
+    ph.empty()
+    reg.pop(call_id, None)
+    job.pop("call_id", None)
+    if entry["error"]:
+        raise RuntimeError(entry["error"])
+    if not (entry["text"] or "").strip():
+        raise RuntimeError("모델이 빈 응답을 반환했습니다.")
+    if entry["stop_reason"] == "max_tokens":
+        job.setdefault("truncated_stages", []).append(stage_key)
+    return entry["text"]
+
+
 # ─── v3.19.0 · Unit 생성 단계 분할 실행기 (5-1, UNIT 02~12) ───
 # [실제 사고] 《11号車》 UNIT 05 — 자동 재생성 2회까지 한 번에 돌리면 Unit 하나에
 # 9~13분이 걸렸다. 그사이 Streamlit 웹소켓이 끊겨('Connecting') 스크립트가 에러 없이
@@ -3965,7 +4095,9 @@ def _unit_job_finalize(job: dict):
         )
     elif job.get("best_should_regen") and job.get("max_retries", 0) == 0:
         notes_.append("BJND 기준 초과 항목이 있지만 자동 재생성을 끈 상태라 1차 생성본을 저장했습니다.")
-    if job.get("resumed"):
+    if job.get("truncated_stages"):
+        notes_.append("AI 응답이 출력 한도에 닿은 단계가 있었습니다. 원고 끝부분을 확인하세요.")
+    if job.get("resumed") or job.get("reattached"):
         notes_.append("생성 중 연결이 한 번 끊겼지만, 저장된 단계부터 이어서 완료했습니다.")
     if incomplete:
         notes_.append("원고가 아직 짧거나 끝맺음이 미완성일 수 있습니다. 5-2 다시 쓰기나 재생성을 권장합니다.")
@@ -4002,12 +4134,18 @@ def run_unit_job_step():
     starts = job.setdefault("starts", {})
 
     # 같은 단계가 반복해서 끊기면 크레딧 낭비를 막기 위해 멈추고 작가에게 묻는다.
-    if job.get("paused") or starts.get(stage_key, 0) >= UNIT_JOB_MAX_STARTS:
+    _in_flight = bool(job.get("call_id")) and job.get("call_id") in _bg_call_registry()
+    if job.get("paused") or (starts.get(stage_key, 0) >= UNIT_JOB_MAX_STARTS and not _in_flight):
         job["paused"] = True
         has_draft = bool((st.session_state["unit_drafts"].get(job["unit"]) or "").strip()) and job.get("chosen")
         st.warning(
-            f"⏸ {_unit_job_stage_label(job)} 단계가 {starts.get(stage_key, 0)}번 시작됐지만 "
-            "연결이 끊겨 끝나지 못했습니다. 크레딧 낭비를 막기 위해 자동 진행을 멈췄습니다."
+            (
+                f"⏸ {_unit_job_stage_label(job)} 단계에서 오류가 나 자동 진행을 멈췄습니다. "
+                f"(오류: {job['last_error']})"
+                if job.get("last_error") else
+                f"⏸ {_unit_job_stage_label(job)} 단계가 {starts.get(stage_key, 0)}번 시작됐지만 "
+                "끝나지 못했습니다(서버 재시작 등). 크레딧 낭비를 막기 위해 자동 진행을 멈췄습니다."
+            )
             + (f" 지금까지의 최선본('{job['chosen']}')은 이미 저장되어 있습니다." if has_draft else "")
         )
         _pc1, _pc2 = st.columns(2)
@@ -4015,6 +4153,7 @@ def run_unit_job_step():
             if st.button("이 단계 다시 시도", use_container_width=True, key="unit_job_retry"):
                 starts[stage_key] = 0
                 job["paused"] = False
+                job.pop("last_error", None)
                 st.rerun()
         with _pc2:
             if has_draft:
@@ -4029,19 +4168,16 @@ def run_unit_job_step():
                     st.rerun()
         return
 
-    if starts.get(stage_key, 0) >= 1:
-        job["resumed"] = True
-    starts[stage_key] = starts.get(stage_key, 0) + 1
-
-    st.info(
-        f"⏳ {_unit_job_stage_label(job)} 진행 중… 단계마다 결과를 저장하므로 "
-        "연결이 끊겨도 이 단계부터 이어서 진행합니다."
-    )
+    _label = _unit_job_stage_label(job)
     try:
-        with st.spinner(_unit_job_stage_label(job) + " 진행 중..."):
+        if True:
             if job["phase"] == "gen":
-                text = llm_call(_build_unit_prompt_for(unit_no, job.get("hint", "")),
-                                max_tokens=MAX_TOKENS_LONG, use_opus=True)
+                # v3.19.1 — 백그라운드 호출. 재접속해도 같은 호출을 이어서 기다린다.
+                text = bg_llm_call(
+                    job,
+                    lambda: _build_unit_prompt_for(unit_no, job.get("hint", "")),
+                    MAX_TOKENS_LONG, True, _label,
+                )
                 job["cand_text"] = ensure_final_ending(text, unit_no)   # 즉시 저장
                 if is_incomplete_text(job["cand_text"], unit_no):
                     job["phase"] = "expand"
@@ -4049,21 +4185,26 @@ def run_unit_job_step():
                     _unit_job_judge(job, job["cand_text"])
             elif job["phase"] == "expand":
                 cur = job.get("cand_text", "")
-                expand_prompt = build_expand_incomplete_unit_prompt(
-                    unit_no=unit_no,
-                    current_text=cur,
-                    target_length=UNIT_TARGET_LENGTHS.get(unit_no, 8000),
-                    min_length=UNIT_MIN_LENGTHS.get(unit_no, 6000),
+                extra = bg_llm_call(
+                    job,
+                    lambda: build_expand_incomplete_unit_prompt(
+                        unit_no=unit_no,
+                        current_text=cur,
+                        target_length=UNIT_TARGET_LENGTHS.get(unit_no, 8000),
+                        min_length=UNIT_MIN_LENGTHS.get(unit_no, 6000),
+                    ),
+                    MAX_TOKENS_LONG, True, _label,
                 )
-                extra = llm_call(expand_prompt, max_tokens=MAX_TOKENS_LONG, use_opus=True)
                 merged = ensure_final_ending((cur.rstrip() + "\n\n" + extra.strip()).strip(), unit_no)
                 job["cand_text"] = merged                                  # 즉시 저장
                 _unit_job_judge(job, merged)
             elif job["phase"] == "finalize":
-                _unit_job_finalize(job)
+                with st.spinner(_label + " 진행 중..."):
+                    _unit_job_finalize(job)
     except Exception as e:
         # API 오류 등: 저장된 단계는 그대로 두고 일시정지한다.
         job["paused"] = True
+        job["last_error"] = str(e)[:300]
         set_status(f"UNIT {unit_no:02d} 생성 중 오류가 발생했습니다: {e}", "error")
     st.rerun()
 

@@ -191,6 +191,25 @@ from typing import Optional, List
 #   [검증] 11号車 JSON UNIT 01~03으로 순위 계산 확인, 잘린 원고가 뒤로 밀리는 것 확인.
 #   ★ 진단·생성 경로만 수정. 저장된 본문은 건드리지 않는다(규칙 7). ★
 #
+# v3.18.3 (2026-12-09) — Unit 생성 직후 진행 현황 반영 + 결과 요약 (UI 버그 수정)
+#   [실제 사고] 《11号車》 UNIT 04를 v3.18.2로 생성 → 원고(6,785자)는 저장됐는데
+#   상단 '진행 현황'은 여전히 UNIT 04 미완료 · '다음: UNIT 04 원고 생성',
+#   Unit 선택 상자도 ⬜로 남았다. '재생성 1·2차본이 개선되지 않아 기존 원고 유지'
+#   경고가 두 번 떠서 작가가 '끝난 건지, 생성이 안 된 건지' 알 수 없었다.
+#   원인: Streamlit은 위에서 아래로 그린다. 대시보드·선택 상자는 5-1 버튼보다 먼저
+#   그려지므로, 생성 후 화면을 새로 그리지 않으면 생성 전 상태가 그대로 보였다.
+#   1. 5-1 생성(UNIT 02~13) 저장 직후 st.rerun() — 진행 현황·✅ 표시 즉시 반영.
+#   2. render_unit_gen_report() 신설 — 새로 그린 뒤에도 남는 결과 요약 박스.
+#      'UNIT 04 원고 생성 완료 · 저장됨 (N자, 채택: 1차 생성본)' 한 줄로 결론을
+#      먼저 말하고, 재생성 비교는 접힌 '자동 재생성 비교 내역'으로 내렸다.
+#   3. explain_rank_diff() 신설 — 재생성본을 채택/미채택한 이유를 한 줄로 표시
+#      (예: '높음 위반이 더 많음', '위반 수는 같지만 기준 초과 정도가 더 작음').
+#   4. 생성 중 경고 두 줄(재생성 n차본 개선 안 됨) 제거 → 결과 요약으로 통합.
+#   5. 프로젝트 불러오기 / Unit 초기화 시 결과 요약도 비운다.
+#   [검증] streamlit AppTest로 11号車 JSON 불러와 UNIT 04 생성(오프라인 모드) →
+#   진행 현황 '다음: UNIT 05', 결과 요약·비교 내역 표시 확인.
+#   ★ 표시만 바꿨다. 본문은 건드리지 않는다(규칙 7). ★
+#
 # © 2026 BLUE JEANS PICTURES. All rights reserved.
 # ─────────────────────────────────────────────────────────────
 
@@ -893,6 +912,7 @@ def restore_project_snapshot(payload: dict) -> tuple:
     # v3.18.0 — 불러온 작품의 '다음 Unit'으로 STEP 5 선택을 다시 맞춘다.
     # (기존: 불러와도 선택 상자가 UNIT 01에 머물러 어디서 이어갈지 안 보였다)
     st.session_state.pop("step5_selected_unit", None)
+    st.session_state.pop("unit_gen_report", None)  # v3.18.3
 
     msg = f"{restored}개 항목 복원"
     if skipped:
@@ -2578,6 +2598,50 @@ def rank_unit_candidate(text: str, unit_no: int) -> dict:
     }
 
 
+def explain_rank_diff(cand_rank: tuple, best_rank: tuple) -> str:
+    """v3.18.3 — 두 후보 원고의 순위가 갈린 이유를 한 줄로 설명한다."""
+    worse = (
+        "재생성본이 미완성(잘림·분량 미달)",
+        "치명 위반이 더 많음",
+        "높음 위반이 더 많음",
+        "전체 위반 수가 더 많음",
+        "기준 초과 정도가 더 큼",
+    )
+    better = (
+        "이전 원고는 미완성, 재생성본은 완결",
+        "치명 위반이 더 적음",
+        "높음 위반이 더 적음",
+        "전체 위반 수가 더 적음",
+        "위반 수는 같지만 기준 초과 정도가 더 작음",
+    )
+    for i, (c, b) in enumerate(zip(cand_rank, best_rank)):
+        if c != b:
+            return better[i] if c < b else worse[i]
+    return "품질 차이 없음"
+
+
+def render_unit_gen_report(selected_unit: str):
+    """v3.18.3 — 직전 Unit 생성 결과를 한눈에 보이게 표시한다.
+
+    생성 직후 화면을 새로 그리면(st.rerun) 생성 중에 띄운 메시지가 사라지므로,
+    결과를 session_state에 남겨 두고 여기서 다시 보여준다.
+    """
+    rep = st.session_state.get("unit_gen_report") or {}
+    if not rep or rep.get("unit") != selected_unit:
+        return
+    head = rep.get("headline", "")
+    if rep.get("ok"):
+        st.success(head)
+    else:
+        st.warning(head)
+    for line in rep.get("notes", []):
+        st.caption(line)
+    if rep.get("details"):
+        with st.expander("자동 재생성 비교 내역", expanded=False):
+            for line in rep["details"]:
+                st.markdown(f"- {line}")
+
+
 def generate_or_expand_unit(unit_no: int, prompt: str) -> str:
     result = llm_call(prompt, max_tokens=MAX_TOKENS_LONG, use_opus=True)
     result = ensure_final_ending(result, unit_no)
@@ -4016,6 +4080,8 @@ if selected_unit == "01":
 
 # ─── 일반 Unit 생성 (Unit 02~13) ───
 else:
+    # v3.18.3 — 직전 생성 결과 요약 (생성 후 화면을 새로 그려도 남는다)
+    render_unit_gen_report(selected_unit)
     draft_col1, draft_col2, draft_col3 = st.columns([1, 1, 1])
 
     with draft_col1:
@@ -4054,7 +4120,17 @@ else:
                     st.session_state["chapter_titles"][selected_unit] = (
                         ch_title if (ch_title and "—" in ch_title) else "[CHAPTER 13] — 에필로그"
                     )
+                    # v3.18.3 — 진행 현황 즉시 반영
+                    st.session_state["unit_gen_report"] = {
+                        "unit": selected_unit, "ok": True,
+                        "headline": f"UNIT 13 에필로그 생성 완료 · 저장됨 ({len(ch_body if ch_title else result):,}자)",
+                        "notes": [], "details": [],
+                    }
+                    st.rerun()
             else:
+                # v3.18.3 — 재생성 과정 기록 (생성 후 결과 요약에 사용)
+                _gen_meta = {"details": [], "chosen": "1차 생성본", "tries": 0, "best": None}
+
                 def _job():
                     # v3.0 M1: 자동 재생성 로직
                     # 1차 생성
@@ -4095,6 +4171,8 @@ else:
                         best_result = first_result
                         best = rank_unit_candidate(first_result, unit_no)
                         qr_first = best["qr"]
+                        _gen_meta["best"] = best
+                        _gen_meta["details"].append(f"1차 생성본: {best['summary']}")
 
                         if qr_first.get("should_regenerate") and AUTO_REGEN_MAX_RETRIES > 0:
                             st.info(
@@ -4137,16 +4215,19 @@ else:
                             if not retry_result:
                                 continue
                             cand = rank_unit_candidate(retry_result, unit_no)
+                            _gen_meta["tries"] = _attempt
                             if cand["rank"] < best["rank"]:
-                                st.success(
-                                    f"✅ 재생성 {_attempt}차본이 더 좋습니다. 교체합니다. "
-                                    f"(이전: {best['summary']} → 재생성: {cand['summary']})"
+                                _gen_meta["details"].append(
+                                    f"재생성 {_attempt}차본: {cand['summary']} → **채택** "
+                                    f"({explain_rank_diff(cand['rank'], best['rank'])})"
                                 )
+                                _gen_meta["chosen"] = f"재생성 {_attempt}차본"
                                 best_result, best = retry_result, cand
+                                _gen_meta["best"] = best
                             else:
-                                st.warning(
-                                    f"⚠️ 재생성 {_attempt}차본이 개선되지 않아 기존 원고를 유지합니다. "
-                                    f"(기존: {best['summary']} / 재생성: {cand['summary']})"
+                                _gen_meta["details"].append(
+                                    f"재생성 {_attempt}차본: {cand['summary']} → 채택 안 함 "
+                                    f"({explain_rank_diff(cand['rank'], best['rank'])})"
                                 )
                         return best_result
                     return first_result
@@ -4202,6 +4283,37 @@ else:
                     # 캐릭터 등장 추적
                     track_characters(selected_unit, check_text)
 
+                    # v3.18.3 — 결과 요약을 남기고 화면을 새로 그린다.
+                    # 상단 '진행 현황'과 Unit 선택 상자(✅/⬜)는 생성 버튼보다 위에서
+                    # 먼저 그려지므로, 새로 그리지 않으면 방금 만든 Unit이
+                    # 계속 '미완료 · 다음: UNIT n 원고 생성'으로 보였다.
+                    _incomplete = is_incomplete_text(check_text, unit_no)
+                    _notes = []
+                    if _slog:
+                        _notes.append("본문 정리: " + " / ".join(_slog))
+                    if _title_note:
+                        _notes.append(_title_note)
+                    if _gen_meta["tries"]:
+                        _notes.append(
+                            f"BJND 기준 초과로 자동 재생성 {_gen_meta['tries']}회를 시도했고, "
+                            f"그중 가장 나은 '{_gen_meta['chosen']}'을 저장했습니다."
+                        )
+                    if _incomplete:
+                        _notes.append("원고가 아직 짧거나 끝맺음이 미완성일 수 있습니다. 5-2 다시 쓰기나 재생성을 권장합니다.")
+                    if qr.get("issues"):
+                        _notes.append("남은 품질 경고는 아래 '품질 리포트'에서 확인하세요. 수정 여부는 작가가 판단합니다.")
+                    st.session_state["unit_gen_report"] = {
+                        "unit": selected_unit,
+                        "ok": not _incomplete,
+                        "headline": (
+                            f"UNIT {unit_no:02d} 원고 생성 완료 · 저장됨 "
+                            f"({len(check_text):,}자, 채택: {_gen_meta['chosen']})"
+                        ),
+                        "notes": _notes,
+                        "details": _gen_meta["details"] if _gen_meta["tries"] else [],
+                    }
+                    st.rerun()
+
     with draft_col2:
         # ── v3.16.3 · 이 Unit 처음부터 다시 쓰기 ──
         # '다시 쓰기'는 기존 원고를 손보는 것이고, 이것은 완전히 새로 뽑는 것이다.
@@ -4238,6 +4350,7 @@ else:
                             if isinstance(st.session_state.get(_d), dict):
                                 st.session_state[_d].pop(selected_unit, None)
                         st.session_state["quality_report"] = {}
+                        st.session_state.pop("unit_gen_report", None)
                         st.session_state[_armed_key] = ""
                         set_status(
                             f"{selected_unit}화를 비웠습니다. 5-1로 새로 생성하세요.", "success"

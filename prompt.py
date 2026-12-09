@@ -3,6 +3,17 @@
 # prompt.py — v3.0 Full Upgrade
 # 2026-04-24
 #
+# v3.19.0 신규 모듈 (M22~M23) + M6·M19 개정 (2026-12-09):
+#   M22 Scene-First Length       — 분량은 장면으로 채운다. 내면 해석·주제 직접 진술 금지.
+#       SCENE_FIRST_LENGTH_BLOCK — 집필 프롬프트와 분량 확장 프롬프트에 주입.
+#   M23 Device Ledger            — 앞 Unit들에 반복된 동작·비유를 금지 목록으로 주입.
+#       build_device_ledger_block() / build_unit_draft_prompt(device_ledger=...)
+#   M6 개정 — 새 설계는 'Opening/Closing Image'(장면 이미지 지정)로 받는다.
+#       기존 'Signature' 문장 설계안도 그대로 작동한다(완성 설계안 보호).
+#   M19 개정 — strip_design_theory(): 집필 프롬프트로 넘기는 설계안 사본에서
+#       '독자 심리 원칙'·BJND 4축 채점·추가 점검·장르 배합 검증 섹션과 이론 용어를 뺀다.
+#       작가의 설계안 원본은 수정하지 않는다.
+#
 # v3.18.1 (2026-12-04) — Closing Signature 따옴표 오탐 수정 (버그 수정):
 #   신규 M 모듈 없음. 룰 본문 변경 없음. main.py 진단 함수만 수정.
 #
@@ -759,6 +770,9 @@ BLUEPRINT_ADHERENCE_BLOCK_HEAD = """
 4) 클리프행어 유형 — 설계안이 지정한 유형(C1~C6)으로 닫는다.
 5) Opening / Closing Signature — 첫 문장과 마지막 문장을 그 시그니처의
    이미지·리듬·톤으로 쓴다. 문장을 그대로 복제하지는 말고 결을 옮긴다.
+   (v3.19.0) 설계안이 'Opening Image / Closing Image'로 되어 있으면
+   그것은 문장이 아니라 장면의 이미지·행동이다. 그 이미지로 시작하고
+   그 이미지로 닫되, 문장은 이 Unit의 흐름에서 새로 쓴다.
    ★★ Closing Signature는 이 Unit의 ★마지막 문장★이다. (v3.16.5) ★★
    그 문장을 쓴 뒤에는 단 한 문단도 더 쓰지 마라.
    ❌ 실제 사고 — Closing Signature를 원고 58% 지점에 쓰고, 그 뒤로
@@ -1031,13 +1045,68 @@ def extract_blueprint_chapter_title(all_blueprints_text: str, unit_no) -> str:
     return title.strip()
 
 
+# v3.19.0 — 설계 메모 중 집필 프롬프트에 넘기지 않을 이론 항목.
+# 설계안은 그대로 두고(작가 확정본), 집필 프롬프트로 넘기는 사본에서만 뺀다.
+# 실측 — 《폭설 산장의 네 여자》 UNIT 12 설계의 'Zeigarnik / Mystery Box /
+# 정서 회수' 메모를 받은 원고가 결말 주제를 문장으로 설명하는 쪽으로 기울었다.
+_DESIGN_THEORY_LINE_RE = re.compile(
+    r"^\s*[-*·]*\s*\*{0,2}\s*(?:독자 심리 원칙|독자 심리)"
+)
+_DESIGN_THEORY_SECTION_RE = re.compile(
+    r"^\s*(?:\*{0,2}\[?BJND 4축 자기채점\]?\*{0,2}|\*?추가 점검|#{1,4}\s*\[(?:장르 배합 검증|"
+    r"Twist Map|BJND))"
+)
+_THEORY_WORDS = (
+    "Zeigarnik", "Mystery Box", "Dramatic Irony", "Information Gap",
+    "Sunk Cost", "Loss Aversion", "Pratfall", "Peak-End", "Peak End",
+)
+_DESIGN_THEORY_CLAUSE_RE = re.compile(
+    r"\s*[—–-]\s*[^—–\n]*(?:" + "|".join(re.escape(w) for w in _THEORY_WORDS) + r")[^—–\n]*$"
+)
+_DESIGN_THEORY_TERMS_RE = re.compile(
+    r"\s*\((?:[^()]*?)(?:Zeigarnik|Mystery Box|Dramatic Irony|Information Gap|"
+    r"Sunk Cost|Loss Aversion|Pratfall|Peak-?End)[^()]*\)"
+)
+
+
+def strip_design_theory(blueprint_text: str) -> str:
+    """집필 프롬프트용 설계안 사본에서 이론·채점 메모를 걷어낸다. (v3.19.0)
+
+    남기는 것 — 무대·핵심 사건·감정 변화·Hook/Punch·시그니처(이미지)·
+                 Plant/Payoff·클리프행어 유형·반전·배신·정보 레이어 등 플롯 정보.
+    빼는 것   — '독자 심리 원칙' 줄 / BJND 4축 자기채점 / 추가 점검 /
+                 장르 배합 검증·Twist Map 섹션 / 이론 용어가 든 괄호·덧붙임 구절.
+    ★ 작가의 설계안 원본(session_state)은 건드리지 않는다. ★
+    """
+    if not blueprint_text:
+        return blueprint_text
+    out, skipping = [], False
+    for line in blueprint_text.split("\n"):
+        if _DESIGN_THEORY_SECTION_RE.match(line):
+            skipping = True
+            continue
+        if skipping:
+            # 다음 Unit/그룹 머리표나 수평선을 만나면 건너뛰기를 끝낸다
+            if re.match(r"^\s*(?:#{1,4}\s*\[?UNIT|\[UNIT\s*\d)", line):
+                skipping = False
+            else:
+                continue
+        if _DESIGN_THEORY_LINE_RE.match(line):
+            continue
+        line = _DESIGN_THEORY_TERMS_RE.sub("", line)
+        line = _DESIGN_THEORY_CLAUSE_RE.sub("", line)
+        out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
 def build_blueprint_adherence_block(all_blueprints_text: str, unit_no) -> str:
     """해당 Unit 설계안을 HARD CONSTRAINT 블록으로 감싸 돌려준다. (v3.15 M19)
 
     설계안이 없으면 빈 문자열을 돌려주므로, 설계 없이 집필하는 경로에서도
     프롬프트가 깨지지 않는다.
+    v3.19.0 — strip_design_theory()로 이론·채점 메모를 뺀 사본을 넣는다.
     """
-    bp = extract_unit_blueprint(all_blueprints_text, unit_no)
+    bp = strip_design_theory(extract_unit_blueprint(all_blueprints_text, unit_no))
     if not bp:
         return ""
     return f"{BLUEPRINT_ADHERENCE_BLOCK_HEAD}\n\n{bp}\n──────────────────────────────────────────"
@@ -2924,8 +2993,11 @@ def build_unit_blueprint_prompt(group_key,working_title,genre,format_mode,pov,ov
 - 감정 변화:
 - Hook (장면 시작):
 - Punch (장면 종결):
-- Opening Signature (이 Unit의 첫 문장 시그니처 — v3.0 M6): 한 문장으로 예시 제시
-- Closing Signature (이 Unit의 마지막 문장 시그니처 — v3.0 M6): 한 문장으로 예시 제시
+- Opening Image (이 Unit의 첫 장면 이미지 — v3.19.0 M6 개정): 완성 문장이 아니라
+  '누가 / 무엇을 / 어떤 사물·행동으로' 시작하는지 한 줄로 지정. 예) 다니엘이 꺼진 벽난로의 재를 손바닥으로 덮는다
+- Closing Image (이 Unit의 마지막 장면 이미지 — v3.19.0 M6 개정): 같은 방식으로 한 줄.
+  ★ 완성 문장을 쓰지 마라. 문장은 집필 단계가 장면의 흐름 속에서 쓴다. ★
+  (v3.18까지의 'Opening/Closing Signature' 문장 지정은 원고를 빈칸 채우기로 만들었다.)
 - 클리프행어 유형 (C1~C6 중 선택):
 - 반전 (Twist): 이 Unit에 배치되는 반전의 레벨(L1~L5)과 내용. 없으면 "없음".
 - 배신 추적: 이 Unit에서 동맹/적대 관계의 변화. 배신자의 행동이나 복선.
@@ -2983,7 +3055,51 @@ def build_unit_blueprint_prompt(group_key,working_title,genre,format_mode,pov,ov
 [STYLE DNA] {style_dna}""".strip()
 
 
-def build_unit_draft_prompt(unit_no,working_title,genre,format_mode,pov,overview,characters,synopsis,notes,story_reinforcement_merged,all_blueprints_text,previous_drafts,style_dna,style_strength,target_length,min_length,locked_block="",profession_text="",period_keys=None,retry_hint="",metric_watchlist="",food_signature=True,continuity_ledger=""):
+# =================================================================
+# [0-19] v3.19.0 신규 블록: M22 SCENE-FIRST LENGTH — 분량은 장면으로 채운다
+# =================================================================
+# 실측 — 《폭설 산장의 네 여자》 UNIT 04~12 집필에서 첫 초안이 매번
+# 최소 분량보다 1,000자가량 짧게 끝났다. 분량을 채우려고 덧붙인 것은
+# 대부분 시점 인물이 상황을 해석하는 내면 문단이었고, 그 결과 대사 비중이
+# 0~5%로 떨어지고 '…임을 알았다'류 해석 종결이 늘었다. M18(서술 거리)이
+# 막으려는 과잉 노출을 분량 규칙이 거꾸로 부추긴 것이다.
+SCENE_FIRST_LENGTH_BLOCK = """
+[★★ M22 SCENE-FIRST LENGTH — 분량은 장면으로 채운다 (v3.19.0) ★★]
+분량이 모자랄 때 늘리는 방법은 단 하나 — 장면을 더하는 것이다.
+✅ 허용: 설계안의 사건 순서 안에서
+   · 인물끼리 부딪히는 대면 장면(대사가 오가는 장면)을 하나 더 세운다.
+   · 이미 있는 장면의 행동·감각·대사를 실제 시간만큼 펼친다.
+   · 조연의 반응·소품의 쓰임으로 장면 안의 긴장을 한 번 더 비튼다.
+❌ 금지:
+   · 시점 인물이 지금 일어난 일의 의미를 해석하는 문단을 덧붙이기.
+   · '…임을 알았다 / 깨달았다 / 그것이 무엇을 뜻하는지 알았다'로 끝나는 문장 늘리기.
+   · 작품의 주제를 문장으로 말하기 (예: "두 번째 기회는 없었다").
+   · 이미 쓴 회상·비유를 다른 말로 다시 쓰기.
+★ 대사가 한 줄도 없는 Unit은 설계안이 '침묵'을 명시한 경우에만 허용한다. ★
+""".strip()
+
+
+def build_device_ledger_block(rows) -> str:
+    """M23 DEVICE LEDGER — 앞 Unit들에 이미 반복된 동작·비유를 금지 목록으로. (v3.19.0)
+
+    rows: quality_checks.build_device_ledger() 결과 [(장치, 종류, [Unit…]), …]
+    """
+    if not rows:
+        return ""
+    lines = []
+    for dev, kind, units in rows:
+        us = ", ".join(f"{u:02d}" for u in units)
+        lines.append(f"- [{kind}] '{dev}' — UNIT {us}")
+    return (
+        "[★ M23 DEVICE LEDGER — 이미 여러 Unit에서 쓴 장치 (v3.19.0) ★]\n"
+        "아래 동작·비유는 앞 Unit들에서 반복되어 독자에게 버릇으로 읽힌다.\n"
+        "이번 Unit에서는 쓰지 마라. 같은 감정·반응은 다른 행동으로 보여라.\n"
+        "단, 설계안의 Plant/Payoff가 지정한 모티프(예: 담요)는 예외다.\n"
+        + "\n".join(lines)
+    )
+
+
+def build_unit_draft_prompt(unit_no,working_title,genre,format_mode,pov,overview,characters,synopsis,notes,story_reinforcement_merged,all_blueprints_text,previous_drafts,style_dna,style_strength,target_length,min_length,locked_block="",profession_text="",period_keys=None,retry_hint="",metric_watchlist="",food_signature=True,continuity_ledger="",device_ledger=""):
     """Unit 원고 생성 프롬프트 (v3.0)
     v3.0 추가:
       - POV Discipline (M8)
@@ -3054,6 +3170,8 @@ def build_unit_draft_prompt(unit_no,working_title,genre,format_mode,pov,overview
 이 Unit의 설계안(blueprint)에 "Opening Signature"와 "Closing Signature"가 명시되어 있다면,
 첫 문장과 마지막 문장을 그 시그니처의 결로 작성하라. 시그니처의 이미지·리듬·톤을 반영하되,
 문장 자체를 그대로 복제하지는 마라.
+(v3.19.0) "Opening Image"/"Closing Image"로 되어 있으면 그 장면 이미지로 열고 닫아라.
+이미지를 설명하는 문장을 덧붙이지 말고, 이미지 자체가 독자에게 남게 하라.
 
 [마지막 훅 문장 검증 — v3.15 M6 보강]
 ★ 마지막 한두 문장(훅)은 작품에서 가장 많이 다시 읽히는 자리다.
@@ -3085,6 +3203,12 @@ def build_unit_draft_prompt(unit_no,working_title,genre,format_mode,pov,overview
     cont_block = build_continuity_block(continuity_ledger)
     cont_section = f"\n{cont_block}\n" if cont_block else ""
 
+    # v3.19.0 M23 Device Ledger — 앞 Unit들에서 반복된 동작·비유 (문자열로 받는다)
+    device_section = f"\n{device_ledger}\n" if device_ledger else ""
+
+    # v3.19.0 — 하단 참고용 전체 설계도 이론 메모를 뺀 사본으로 넘긴다
+    all_blueprints_text = strip_design_theory(all_blueprints_text)
+
     return f"""다음 작품의 UNIT {unit_no:02d} 실제 원고를 작성하라. (Novel Engine v3.0)
 
 {retry_section}
@@ -3092,6 +3216,8 @@ def build_unit_draft_prompt(unit_no,working_title,genre,format_mode,pov,overview
 {bp_section}
 
 {cont_section}
+
+{device_section}
 
 {metric_section}
 
@@ -3148,6 +3274,8 @@ Punch 규칙: {r['punch_rule']}
 - 감각적 진입, 행동, 대사, 갈등, 감정 변화가 살아 있어야 한다
 - 중요한 대면 장면은 축약하지 말 것
 - 목표 분량 약 {target_length}자, 최소 {min_length}자 이상
+
+{SCENE_FIRST_LENGTH_BLOCK}
 
 [장면 다양성 규칙 — SCENE DIVERSITY]
 ★ AI가 반복하는 4대 장면 패턴을 금지한다. ★
@@ -3221,6 +3349,8 @@ def build_expand_incomplete_unit_prompt(unit_no,current_text,target_length,min_l
 - 전체 결과가 최소 {min_length}자 이상, 가능하면 {target_length}자 내외
 - 서문 없이 바로 이어서 쓸 것
 - {fr}
+
+{SCENE_FIRST_LENGTH_BLOCK}
 
 [현재 원고]
 {current_text}""".strip()
@@ -4286,9 +4416,9 @@ Punch 규칙: {r['punch_rule']}
 #              구분해 '해야 하는 순서'와 '필요할 때 쓰는 도구'를 갈랐다.
 #            ③ Chapter 1 4단계 진행 표시 추가 (✅/⬜ 체크라인).
 #            ④ STEP 2·3·4·5·6 헤더에 실행 순서 한 줄 안내 추가.
-NOVEL_ENGINE_VERSION = "v3.18.1"
-NOVEL_ENGINE_BUILD_DATE = "2026-12-04"
-NOVEL_ENGINE_VERSION_TAG = "v3.18.1 / 2026-12-04 / 진행 현황·다음 할 일 UI + Closing Signature 따옴표 오탐 수정"
+NOVEL_ENGINE_VERSION = "v3.19.0"
+NOVEL_ENGINE_BUILD_DATE = "2026-12-09"
+NOVEL_ENGINE_VERSION_TAG = "v3.19.0 / 2026-12-09 / M22 장면 우선 분량·M23 반복 장치 원장·오탐 수정·위치 표시"
 
 def get_novel_engine_version_info() -> str:
     """Novel Engine v3.0 메타 정보."""

@@ -9,4 +9,7 @@ font = "sans serif"
 [server]
 headless = true
 runOnSave = true
+# v3.18.2 — Streamlit Cloud의 inotify 한도 초과 경고(로그 잡음) 제거.
+# inotify 대신 주기 확인(poll) 방식으로 파일 변경을 감지한다. 앱 동작에는 영향 없음.
+fileWatcherType = "poll"
 maxUploadSize = 50

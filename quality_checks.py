@@ -1,13 +1,13 @@
-"""quality_checks.py — BLUE JEANS NOVEL ENGINE 원고 진단 모듈 (v3.19.0 신설)
+"""quality_checks.py — BLUE JEANS NOVEL ENGINE 원고 진단 모듈 (v3.20.0 신설)
 
 main.py는 불러오는 순간 Streamlit 화면을 그리기 시작해서, 그 안의 검사
-함수는 따로 시험할 수 없었다. v3.19.0부터 원고 검사 로직을 이 파일로
+함수는 따로 시험할 수 없었다. v3.20.0부터 원고 검사 로직을 이 파일로
 옮겼다. Streamlit에 의존하지 않는 순수 함수만 둔다. 실제 작품 JSON으로
 단독 회귀 테스트를 돌릴 수 있다.
 
 ★ 모든 함수는 진단만 한다. 본문은 한 글자도 고치지 않는다 (작업 규칙 7). ★
 
-v3.19.0 변경
+v3.20.0 변경
   · 정규식 오탐 3종 수정 — 비유('반듯' 제외·한 문장 한정), 현재형(대사 제외·
     '~것이다.' 추측 종결 제외), 창밖('내려다보'는 같은 문장에 창이 있을 때만).
   · 임계치 분량 비례 — 7,000자를 넘는 Unit만 비례 상향. 짧은 Unit은 그대로.
@@ -121,7 +121,7 @@ METRIC_SCAN_RE = (
 METRIC_SCAN_SKIP_KEYS = ("version", "engine", "_meta", "_id", "id", "score", "ratio")
 
 # ─────────────────────────────────────────────────────────────
-# v3.19.0 — 오탐 수정 정규식
+# v3.20.0 — 오탐 수정 정규식
 # ─────────────────────────────────────────────────────────────
 # 비유: '마치 … 처럼'은 같은 문장(40자) 안에서만. '반듯'의 '듯'은 제외.
 SIMILE_MACHI_RE = r"마치[^.!?\n]{0,40}?처럼"
@@ -170,7 +170,7 @@ def analyze_unit_quality(text: str) -> dict:
     stats = {}
     violations = {}  # v3.0 신규: 재생성 트리거용
 
-    # v3.19.0 — 임계치 분량 비례. 기준 분량(7,000자)을 넘는 Unit만 비례해서
+    # v3.20.0 — 임계치 분량 비례. 기준 분량(7,000자)을 넘는 Unit만 비례해서
     # 올린다. 짧은 Unit의 기준은 그대로라 기존 판정보다 느슨해지지 않는다.
     T = scaled_thresholds(len(text))
     _sc = threshold_scale(len(text))
@@ -211,7 +211,7 @@ def analyze_unit_quality(text: str) -> dict:
         }
 
     # ── "마치 ~처럼" / "~듯했다" / "~같았다" 반복 (v3.0 신규) ──
-    # v3.19.0 — '마치…처럼'은 한 문장 안에서만 잡는다(전에는 줄 끝까지 번졌다).
+    # v3.20.0 — '마치…처럼'은 한 문장 안에서만 잡는다(전에는 줄 끝까지 번졌다).
     #            '반듯했다/반듯이'의 '듯'은 비유가 아니므로 제외한다.
     cnt_macheoreom = len(re.findall(SIMILE_MACHI_RE, text))
     cnt_deuthaetda = len(re.findall(SIMILE_DEUT_RE, text))
@@ -231,7 +231,7 @@ def analyze_unit_quality(text: str) -> dict:
 
     # ── 장면 반복 ──
     cnt_phone = len(re.findall(r"전화|휴대폰이|진동했다|문자|메시지가", text))
-    # v3.19.0 — '내려다보'는 같은 문장에 창이 있을 때만 창밖 묘사로 센다.
+    # v3.20.0 — '내려다보'는 같은 문장에 창이 있을 때만 창밖 묘사로 센다.
     cnt_window = count_window_gazes(text)
     cnt_elevator = len(re.findall(r"엘리베이터|로비를|현관을", text))
     stats["전화/메시지"] = cnt_phone
@@ -247,7 +247,7 @@ def analyze_unit_quality(text: str) -> dict:
         violations["엘리베이터"] = {"count": cnt_elevator, "threshold": 2, "severity": "low"}
 
     # ── 시제 체크 (v3.0: 치명적) ──
-    # v3.19.0 — 대사 안의 현재형은 자연스러우므로 제외하고 서술만 센다.
+    # v3.20.0 — 대사 안의 현재형은 자연스러우므로 제외하고 서술만 센다.
     #            '~했을 것이다.' 같은 추측 종결은 과거 서술의 일부라 제외한다.
     present_patterns = re.findall(PRESENT_ENDING_RE, _QUOTE_SPAN_RE.sub("", text))
     cnt_present = len(present_patterns)
@@ -481,7 +481,7 @@ def analyze_unit_quality(text: str) -> dict:
         }
 
     # ══════════════════════════════════════════════════════
-    # v3.19.0 M22 SCENE-FIRST — 대사 비중 / 해석 문장 비중 (진단 전용, low)
+    # v3.20.0 M22 SCENE-FIRST — 대사 비중 / 해석 문장 비중 (진단 전용, low)
     # ══════════════════════════════════════════════════════
     # 분량을 채우려고 내면 해석 문단을 덧붙이면 대사가 사라지고
     # '…임을 알았다/깨달았다' 같은 해석 종결이 늘어난다.
@@ -522,7 +522,7 @@ def analyze_unit_quality(text: str) -> dict:
         "stats": stats,
         "violations": violations,
         "should_regenerate": should_regenerate,
-        # v3.19.0 — 경고가 가리키는 문장 위치. UI '📍 위치 보기'에 쓴다.
+        # v3.20.0 — 경고가 가리키는 문장 위치. UI '📍 위치 보기'에 쓴다.
         "locations": find_issue_locations(text),
         "threshold_scale": _sc,
     }
@@ -530,7 +530,7 @@ def analyze_unit_quality(text: str) -> dict:
 
 
 # =====================================================================
-# v3.19.0 — 보조 함수
+# v3.20.0 — 보조 함수
 # =====================================================================
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 
@@ -639,7 +639,7 @@ def find_issue_locations(text: str, max_per_key: int = 30) -> dict:
 
 
 # =====================================================================
-# Closing Signature / Closing Image 위치 검사 (v3.16.5 → v3.19.0)
+# Closing Signature / Closing Image 위치 검사 (v3.16.5 → v3.20.0)
 # =====================================================================
 _PARTICLE_TAIL_RE = re.compile(
     r"(으로|에서|에게|까지|부터|처럼|보다|이라|라고|하고|은|는|이|가|을|를|에|의|도|만|와|과|로)$"
@@ -677,7 +677,7 @@ def check_closing_signature_position(unit_no: int, text: str, blueprints_text: s
     """Closing Signature(또는 Closing Image)가 원고 끝에 있는지 검사한다.
 
     v3.16.5 — 시그니처 앞 12자를 원고에서 그대로 찾았다.
-    v3.19.0 — 집필 프롬프트는 '문장을 그대로 복제하지 말고 결을 옮겨라'라고
+    v3.20.0 — 집필 프롬프트는 '문장을 그대로 복제하지 말고 결을 옮겨라'라고
       지시한다. 지시를 잘 따른 원고일수록 정확 일치가 없어 '발견되지 않음'
       오탐이 났다(《폭설 산장의 네 여자》 UNIT 01·02). 정확 일치가 없으면
       핵심어가 가장 많이 겹치는 문장을 찾아 그 위치로 판정한다.
@@ -732,7 +732,7 @@ def check_closing_signature_position(unit_no: int, text: str, blueprints_text: s
 
 
 # =====================================================================
-# 앞 Unit 겹침 (v3.15.1 → v3.19.0 순수 함수화 + 흔한 어구 제외)
+# 앞 Unit 겹침 (v3.15.1 → v3.20.0 순수 함수화 + 흔한 어구 제외)
 # =====================================================================
 def _get_draft(drafts: dict, n: int) -> str:
     t = drafts.get(f"{n:02d}") or drafts.get(str(n)) or drafts.get(n) or ""
@@ -813,7 +813,7 @@ def cross_unit_repetition(unit_no: int, text: str, drafts: dict, window: int = 3
 
 
 # =====================================================================
-# v3.19.0 M23 DEVICE LEDGER — 12 Unit 전체의 반복 장치 추적
+# v3.20.0 M23 DEVICE LEDGER — 12 Unit 전체의 반복 장치 추적
 # =====================================================================
 # 집필 프롬프트는 앞 2개 Unit 원문만 본다. 그래서 세 Unit 이상 떨어져
 # 반복되는 동작('고개를 들었다', '숨을 멈췄다')과 비유 출처는 잡히지 않았다.
@@ -854,7 +854,7 @@ def build_device_ledger(drafts: dict, before_unit: int = 14,
 
 
 # =====================================================================
-# v3.19.0 — 회차 제목 점검 (부제 누락 / 설계안 중복)
+# v3.20.0 — 회차 제목 점검 (부제 누락 / 설계안 중복)
 # =====================================================================
 _GROUP_KEYS = ["01-02", "03-04", "05-06", "07-08", "09-10", "11-12"]
 

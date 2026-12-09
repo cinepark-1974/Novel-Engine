@@ -210,6 +210,26 @@ from typing import Optional, List
 #   진행 현황 '다음: UNIT 05', 결과 요약·비교 내역 표시 확인.
 #   ★ 표시만 바꿨다. 본문은 건드리지 않는다(규칙 7). ★
 #
+# v3.19.0 (2026-12-09) — Unit 생성 단계 분할 실행 (연결 끊김 대응)
+#   [실제 사고] 《11号車》 UNIT 05 — 자동 재생성 최대 2회를 한 번의 실행으로 돌려
+#   Unit 하나에 9~13분이 걸렸다. 그사이 Streamlit 웹소켓이 끊겨('Connecting')
+#   스크립트가 에러 없이 멈췄고, 두 번 모두 원고가 저장되지 않은 채 크레딧만 썼다.
+#   1. run_unit_job_step() 신설 — 5-1(UNIT 02~12)을 'API 호출 1회 = 실행 1회'로
+#      쪼갠다: 1차 집필 → (필요 시) 이어쓰기 → 재생성 n차 집필 → 이어쓰기 → 마무리.
+#      각 단계 결과를 session_state['unit_job']에 즉시 저장하고 st.rerun()으로 잇는다.
+#   2. 1차본이 완성되는 즉시 Unit 원고로 저장(_unit_job_commit). 이후 재생성이
+#      끊겨도 원고는 남는다. 재생성본은 더 나을 때만 덮어쓴다.
+#   3. 끊김 후 재접속하면 마지막 저장 단계부터 자동으로 이어 간다. 같은 단계가
+#      2번 시작되고도 못 끝나면 자동 진행을 멈추고(크레딧 보호) '이 단계 다시 시도 /
+#      현재 원고로 마치기' 버튼을 띄운다. API 오류도 같은 일시정지로 처리.
+#   4. 'BJND 자동 재생성 (최대)' 선택 상자 추가 — 끄기/1회/2회 (기본 2회).
+#   5. 진행 중에는 5-1 버튼 비활성화. 프로젝트 불러오기 시 진행 중 작업 제거.
+#   [검증] streamlit AppTest(오프라인 모드)로 11号車 JSON 로드 후
+#     ① 정상 흐름(1차+재생성 2회) 완료·진행 현황 'UNIT 05' 반영
+#     ② 재생성 도중 끊김 재현 → 이어서 완료 + '연결이 한 번 끊겼지만' 안내
+#     ③ 같은 단계 2회 끊김 → 일시정지 → '현재 원고로 마치기'로 마무리 확인.
+#   ★ 실행 구조만 바꿨다. 본문은 건드리지 않는다(규칙 7). ★
+#
 # © 2026 BLUE JEANS PICTURES. All rights reserved.
 # ─────────────────────────────────────────────────────────────
 
@@ -913,6 +933,7 @@ def restore_project_snapshot(payload: dict) -> tuple:
     # (기존: 불러와도 선택 상자가 UNIT 01에 머물러 어디서 이어갈지 안 보였다)
     st.session_state.pop("step5_selected_unit", None)
     st.session_state.pop("unit_gen_report", None)  # v3.18.3
+    st.session_state.pop("unit_job", None)  # v3.19.0 — 다른 작품의 진행 중 작업 제거
 
     msg = f"{restored}개 항목 복원"
     if skipped:
@@ -3825,6 +3846,228 @@ selected_unit = st.selectbox(
     ),
 )
 
+# ─── v3.19.0 · Unit 생성 단계 분할 실행기 (5-1, UNIT 02~12) ───
+# [실제 사고] 《11号車》 UNIT 05 — 자동 재생성 2회까지 한 번에 돌리면 Unit 하나에
+# 9~13분이 걸렸다. 그사이 Streamlit 웹소켓이 끊겨('Connecting') 스크립트가 에러 없이
+# 멈췄고, 그때까지 쓴 원고와 API 크레딧이 함께 날아갔다.
+# 해결: 생성을 'API 호출 1회 = 실행 1회' 단계로 쪼갠다. 각 단계 결과는 즉시
+# session_state에 저장하고 st.rerun()으로 다음 단계를 잇는다. 연결이 끊겨도
+# 다음 실행에서 마지막으로 저장된 단계부터 이어서 진행한다.
+UNIT_JOB_KEY = "unit_job"
+UNIT_JOB_MAX_STARTS = 2   # 같은 단계가 이 횟수만큼 시작됐는데 끝나지 않으면 일시정지
+
+
+def _build_unit_prompt_for(unit_no: int, retry_hint: str = "") -> str:
+    return build_unit_draft_prompt(
+        unit_no=unit_no,
+        working_title=working_title,
+        genre=genre,
+        format_mode=format_mode,
+        pov=pov,
+        overview=overview,
+        characters=characters,
+        synopsis=synopsis,
+        notes=notes,
+        story_reinforcement_merged=story_merged_text,
+        all_blueprints_text=all_blueprints_text,
+        previous_drafts=gather_recent_drafts(unit_no),
+        style_dna=st.session_state["style_dna"],
+        style_strength=style_strength,
+        target_length=UNIT_TARGET_LENGTHS.get(unit_no, 8000),
+        min_length=UNIT_MIN_LENGTHS.get(unit_no, 6000),
+        locked_block=locked_block,
+        profession_text=profession_text_combined,
+        period_keys=active_period_keys,
+        metric_watchlist=metric_watchlist_block,
+        food_signature=st.session_state.get("signature_food_opening", True),
+        retry_hint=retry_hint,
+        continuity_ledger=gather_continuity_ledger(unit_no),
+    )
+
+
+def _unit_job_commit(job: dict, text: str):
+    """후보 원고를 그 Unit의 원고로 즉시 저장한다 (중간에 끊겨도 남도록)."""
+    unit_key = job["unit"]
+    unit_no = int(unit_key)
+    text, slog = sanitize_manuscript(text, is_final_unit=(unit_no in (12, 13)))
+    ch_title, ch_body = parse_chapter_title(text)
+    st.session_state["unit_drafts"][unit_key] = ch_body if ch_title else text
+    final_title, title_note = resolve_chapter_title(unit_no, ch_title, all_blueprints_text)
+    st.session_state["chapter_titles"][unit_key] = final_title
+    job["slog"] = slog or []
+    job["title_note"] = title_note or ""
+
+
+def _unit_job_judge(job: dict, text: str):
+    """완성된 후보를 지금까지의 최선본과 비교하고 다음 단계를 정한다. (API 호출 없음)"""
+    unit_no = int(job["unit"])
+    cand = rank_unit_candidate(text, unit_no)
+    att = job["attempt"]
+    if att == 0:
+        job["details"].append(f"1차 생성본: {cand['summary']}")
+        adopt = True
+    else:
+        job["tries"] = att
+        adopt = list(cand["rank"]) < list(job["best_rank"])
+        why = explain_rank_diff(tuple(cand["rank"]), tuple(job["best_rank"]))
+        job["details"].append(
+            f"재생성 {att}차본: {cand['summary']} → "
+            + (f"**채택** ({why})" if adopt else f"채택 안 함 ({why})")
+        )
+    if adopt:
+        _unit_job_commit(job, text)
+        job["chosen"] = "1차 생성본" if att == 0 else f"재생성 {att}차본"
+        job["best_rank"] = list(cand["rank"])
+        job["best_violations"] = cand["qr"].get("violations", {}) or {}
+        job["best_should_regen"] = bool(cand["qr"].get("should_regenerate"))
+    job["cand_text"] = ""
+    if job["best_should_regen"] and att < job["max_retries"]:
+        job["attempt"] = att + 1
+        job["hint"] = build_retry_hint(job["best_violations"])
+        job["phase"] = "gen"
+    else:
+        job["phase"] = "finalize"
+
+
+def _unit_job_finalize(job: dict):
+    """요약·상태 원장·품질 리포트를 만들고 결과 요약을 남긴다."""
+    unit_key = job["unit"]
+    unit_no = int(unit_key)
+    check_text = st.session_state["unit_drafts"].get(unit_key, "") or ""
+    if not check_text.strip():
+        st.session_state.pop(UNIT_JOB_KEY, None)
+        return
+    qr = analyze_unit_quality(check_text)
+    _cross = analyze_cross_unit_repetition(unit_no, check_text)
+    _sigpos = check_closing_signature_position(unit_no, check_text, all_blueprints_text)
+    if _cross or _sigpos:
+        qr["issues"] = list(qr.get("issues", [])) + _sigpos + _cross
+    st.session_state["quality_report"] = qr
+    if not job.get("summary_done"):
+        summary = generate_unit_summary(unit_no, check_text)
+        if summary:
+            st.session_state.setdefault("unit_summaries", {})
+            st.session_state["unit_summaries"][unit_key] = summary
+        job["summary_done"] = True
+    generate_continuity_ledger(unit_no, check_text)
+    track_characters(unit_key, check_text)
+
+    incomplete = is_incomplete_text(check_text, unit_no)
+    notes_ = []
+    if job.get("slog"):
+        notes_.append("본문 정리: " + " / ".join(job["slog"]))
+    if job.get("title_note"):
+        notes_.append(job["title_note"])
+    if job.get("tries"):
+        notes_.append(
+            f"BJND 기준 초과로 자동 재생성 {job['tries']}회를 시도했고, "
+            f"그중 가장 나은 '{job['chosen']}'을 저장했습니다."
+        )
+    elif job.get("best_should_regen") and job.get("max_retries", 0) == 0:
+        notes_.append("BJND 기준 초과 항목이 있지만 자동 재생성을 끈 상태라 1차 생성본을 저장했습니다.")
+    if job.get("resumed"):
+        notes_.append("생성 중 연결이 한 번 끊겼지만, 저장된 단계부터 이어서 완료했습니다.")
+    if incomplete:
+        notes_.append("원고가 아직 짧거나 끝맺음이 미완성일 수 있습니다. 5-2 다시 쓰기나 재생성을 권장합니다.")
+    if qr.get("issues"):
+        notes_.append("남은 품질 경고는 아래 '품질 리포트'에서 확인하세요. 수정 여부는 작가가 판단합니다.")
+    st.session_state["unit_gen_report"] = {
+        "unit": unit_key,
+        "ok": not incomplete,
+        "headline": (
+            f"UNIT {unit_no:02d} 원고 생성 완료 · 저장됨 "
+            f"({len(check_text):,}자, 채택: {job['chosen']})"
+        ),
+        "notes": notes_,
+        "details": job["details"] if job.get("tries") else [],
+    }
+    st.session_state.pop(UNIT_JOB_KEY, None)
+    set_status(f"UNIT {unit_no:02d} 원고 생성이 완료되었습니다.", "success")
+
+
+def _unit_job_stage_label(job: dict) -> str:
+    att = job["attempt"]
+    who = "1차 생성" if att == 0 else f"자동 재생성 {att}/{job['max_retries']}"
+    what = {"gen": "본문 집필", "expand": "분량 이어쓰기", "finalize": "요약·상태 원장 정리"}[job["phase"]]
+    return f"UNIT {int(job['unit']):02d} · {who} · {what}"
+
+
+def run_unit_job_step():
+    """대기 중인 Unit 생성 작업이 있으면 한 단계만 실행하고 화면을 새로 그린다."""
+    job = st.session_state.get(UNIT_JOB_KEY)
+    if not job:
+        return
+    unit_no = int(job["unit"])
+    stage_key = f"{job['phase']}-{job['attempt']}"
+    starts = job.setdefault("starts", {})
+
+    # 같은 단계가 반복해서 끊기면 크레딧 낭비를 막기 위해 멈추고 작가에게 묻는다.
+    if job.get("paused") or starts.get(stage_key, 0) >= UNIT_JOB_MAX_STARTS:
+        job["paused"] = True
+        has_draft = bool((st.session_state["unit_drafts"].get(job["unit"]) or "").strip()) and job.get("chosen")
+        st.warning(
+            f"⏸ {_unit_job_stage_label(job)} 단계가 {starts.get(stage_key, 0)}번 시작됐지만 "
+            "연결이 끊겨 끝나지 못했습니다. 크레딧 낭비를 막기 위해 자동 진행을 멈췄습니다."
+            + (f" 지금까지의 최선본('{job['chosen']}')은 이미 저장되어 있습니다." if has_draft else "")
+        )
+        _pc1, _pc2 = st.columns(2)
+        with _pc1:
+            if st.button("이 단계 다시 시도", use_container_width=True, key="unit_job_retry"):
+                starts[stage_key] = 0
+                job["paused"] = False
+                st.rerun()
+        with _pc2:
+            if has_draft:
+                if st.button("현재 원고로 마치기", use_container_width=True, key="unit_job_finish"):
+                    job["paused"] = False
+                    job["phase"] = "finalize"
+                    starts.pop("finalize-%d" % job["attempt"], None)
+                    st.rerun()
+            else:
+                if st.button("작업 취소", use_container_width=True, key="unit_job_cancel"):
+                    st.session_state.pop(UNIT_JOB_KEY, None)
+                    st.rerun()
+        return
+
+    if starts.get(stage_key, 0) >= 1:
+        job["resumed"] = True
+    starts[stage_key] = starts.get(stage_key, 0) + 1
+
+    st.info(
+        f"⏳ {_unit_job_stage_label(job)} 진행 중… 단계마다 결과를 저장하므로 "
+        "연결이 끊겨도 이 단계부터 이어서 진행합니다."
+    )
+    try:
+        with st.spinner(_unit_job_stage_label(job) + " 진행 중..."):
+            if job["phase"] == "gen":
+                text = llm_call(_build_unit_prompt_for(unit_no, job.get("hint", "")),
+                                max_tokens=MAX_TOKENS_LONG, use_opus=True)
+                job["cand_text"] = ensure_final_ending(text, unit_no)   # 즉시 저장
+                if is_incomplete_text(job["cand_text"], unit_no):
+                    job["phase"] = "expand"
+                else:
+                    _unit_job_judge(job, job["cand_text"])
+            elif job["phase"] == "expand":
+                cur = job.get("cand_text", "")
+                expand_prompt = build_expand_incomplete_unit_prompt(
+                    unit_no=unit_no,
+                    current_text=cur,
+                    target_length=UNIT_TARGET_LENGTHS.get(unit_no, 8000),
+                    min_length=UNIT_MIN_LENGTHS.get(unit_no, 6000),
+                )
+                extra = llm_call(expand_prompt, max_tokens=MAX_TOKENS_LONG, use_opus=True)
+                merged = ensure_final_ending((cur.rstrip() + "\n\n" + extra.strip()).strip(), unit_no)
+                job["cand_text"] = merged                                  # 즉시 저장
+                _unit_job_judge(job, merged)
+            elif job["phase"] == "finalize":
+                _unit_job_finalize(job)
+    except Exception as e:
+        # API 오류 등: 저장된 단계는 그대로 두고 일시정지한다.
+        job["paused"] = True
+        set_status(f"UNIT {unit_no:02d} 생성 중 오류가 발생했습니다: {e}", "error")
+    st.rerun()
+
+
 # ─── Chapter 1 다단계 생성 시스템 ───
 if selected_unit == "01":
     st.markdown(
@@ -4080,12 +4323,17 @@ if selected_unit == "01":
 
 # ─── 일반 Unit 생성 (Unit 02~13) ───
 else:
+    # v3.19.0 — 진행 중인 Unit 생성 작업이 있으면 한 단계 실행 (끝나면 자동 rerun)
+    run_unit_job_step()
     # v3.18.3 — 직전 생성 결과 요약 (생성 후 화면을 새로 그려도 남는다)
     render_unit_gen_report(selected_unit)
     draft_col1, draft_col2, draft_col3 = st.columns([1, 1, 1])
 
     with draft_col1:
-        if st.button("5-1 · Unit 원고 생성", type="primary", use_container_width=True):
+        if st.button(
+            "5-1 · Unit 원고 생성", type="primary", use_container_width=True,
+            disabled=bool(st.session_state.get(UNIT_JOB_KEY)),
+        ):
             unit_no = int(selected_unit)
 
             if unit_no == 13:
@@ -4128,191 +4376,25 @@ else:
                     }
                     st.rerun()
             else:
-                # v3.18.3 — 재생성 과정 기록 (생성 후 결과 요약에 사용)
-                _gen_meta = {"details": [], "chosen": "1차 생성본", "tries": 0, "best": None}
-
-                def _job():
-                    # v3.0 M1: 자동 재생성 로직
-                    # 1차 생성
-                    prompt = build_unit_draft_prompt(
-                        unit_no=unit_no,
-                        working_title=working_title,
-                        genre=genre,
-                        format_mode=format_mode,
-                        pov=pov,
-                        overview=overview,
-                        characters=characters,
-                        synopsis=synopsis,
-                        notes=notes,
-                        story_reinforcement_merged=story_merged_text,
-                        all_blueprints_text=all_blueprints_text,
-                        previous_drafts=gather_recent_drafts(unit_no),
-                        style_dna=st.session_state["style_dna"],
-                        style_strength=style_strength,
-                        target_length=UNIT_TARGET_LENGTHS.get(unit_no, 8000),
-                        min_length=UNIT_MIN_LENGTHS.get(unit_no, 6000),
-                        locked_block=locked_block,
-                        # v3.0 신규
-                        profession_text=profession_text_combined,
-                        period_keys=active_period_keys,
-                        metric_watchlist=metric_watchlist_block,
-                        food_signature=st.session_state.get("signature_food_opening", True),
-                        retry_hint="",
-                        # v3.15 M17 — 직전까지의 물리 상태 원장 주입
-                        continuity_ledger=gather_continuity_ledger(unit_no),
-                    )
-                    first_result = generate_or_expand_unit(unit_no, prompt)
-
-                    # v3.0 M1: 1차 결과 BJND 검증
-                    # v3.18.2 — AUTO_REGEN_MAX_RETRIES(2)만큼 실제로 반복하고,
-                    #   매번 지금까지의 최선본과 비교해 더 나은 쪽을 남긴다.
-                    #   비교는 rank_unit_candidate()의 5단계 순위로 한다.
-                    if first_result:
-                        best_result = first_result
-                        best = rank_unit_candidate(first_result, unit_no)
-                        qr_first = best["qr"]
-                        _gen_meta["best"] = best
-                        _gen_meta["details"].append(f"1차 생성본: {best['summary']}")
-
-                        if qr_first.get("should_regenerate") and AUTO_REGEN_MAX_RETRIES > 0:
-                            st.info(
-                                f"⚡ BJND Scene Enforcer 발동: 임계치 초과 감지. "
-                                f"자동 재생성 시도 중... "
-                                f"(위반: {', '.join(qr_first.get('violations', {}).keys())})"
-                            )
-                        for _attempt in range(1, AUTO_REGEN_MAX_RETRIES + 1):
-                            if not best["qr"].get("should_regenerate"):
-                                break
-                            # 위반 지표를 힌트로 구성 (현재 최선본 기준)
-                            retry_hint = build_retry_hint(best["qr"].get("violations", {}))
-                            retry_prompt = build_unit_draft_prompt(
-                                unit_no=unit_no,
-                                working_title=working_title,
-                                genre=genre,
-                                format_mode=format_mode,
-                                pov=pov,
-                                overview=overview,
-                                characters=characters,
-                                synopsis=synopsis,
-                                notes=notes,
-                                story_reinforcement_merged=story_merged_text,
-                                all_blueprints_text=all_blueprints_text,
-                                previous_drafts=gather_recent_drafts(unit_no),
-                                style_dna=st.session_state["style_dna"],
-                                style_strength=style_strength,
-                                target_length=UNIT_TARGET_LENGTHS.get(unit_no, 8000),
-                                min_length=UNIT_MIN_LENGTHS.get(unit_no, 6000),
-                                locked_block=locked_block,
-                                profession_text=profession_text_combined,
-                                period_keys=active_period_keys,
-                                metric_watchlist=metric_watchlist_block,
-                                food_signature=st.session_state.get("signature_food_opening", True),
-                                retry_hint=retry_hint,
-                                # v3.15 M17
-                                continuity_ledger=gather_continuity_ledger(unit_no),
-                            )
-                            retry_result = generate_or_expand_unit(unit_no, retry_prompt)
-                            if not retry_result:
-                                continue
-                            cand = rank_unit_candidate(retry_result, unit_no)
-                            _gen_meta["tries"] = _attempt
-                            if cand["rank"] < best["rank"]:
-                                _gen_meta["details"].append(
-                                    f"재생성 {_attempt}차본: {cand['summary']} → **채택** "
-                                    f"({explain_rank_diff(cand['rank'], best['rank'])})"
-                                )
-                                _gen_meta["chosen"] = f"재생성 {_attempt}차본"
-                                best_result, best = retry_result, cand
-                                _gen_meta["best"] = best
-                            else:
-                                _gen_meta["details"].append(
-                                    f"재생성 {_attempt}차본: {cand['summary']} → 채택 안 함 "
-                                    f"({explain_rank_diff(cand['rank'], best['rank'])})"
-                                )
-                        return best_result
-                    return first_result
-
-                done_msg = f"UNIT {unit_no:02d} 원고 생성이 완료되었습니다."
-                if unit_no == 12:
-                    done_msg = "UNIT 12 본편 마무리 생성이 완료되었습니다."
-
-                result = run_with_status(
-                    f"UNIT {unit_no:02d} 원고를 생성 중입니다...",
-                    done_msg,
-                    _job,
-                )
-                if result:  # v3.4.1 — 빈 문자열도 저장하지 않는다
-                    # v3.15 — 잔여 마커 정리. Unit 12는 마지막 '끝.'을 보존한다.
-                    result, _slog = sanitize_manuscript(result, is_final_unit=(unit_no in (12, 13)))
-                    if _slog:
-                        st.caption("본문 정리: " + " / ".join(_slog))
-                    # v3.16 — 제목은 설계안이 정본. 집필 단계 서브타이틀은 폐지.
-                    ch_title, ch_body = parse_chapter_title(result)
-                    st.session_state["unit_drafts"][selected_unit] = ch_body if ch_title else result
-                    _final_title, _title_note = resolve_chapter_title(
-                        unit_no, ch_title, all_blueprints_text
-                    )
-                    st.session_state["chapter_titles"][selected_unit] = _final_title
-                    st.caption(f"회차 제목 — {_final_title}")
-                    if _title_note:
-                        st.info(_title_note)
-                    check_text = ch_body if ch_title else result
-                    if is_incomplete_text(check_text, unit_no):
-                        set_status(
-                            f"UNIT {unit_no:02d}는 생성되었지만 아직 짧거나 미완성일 수 있습니다. 다시 쓰기나 재생성을 권장합니다.",
-                            "warning",
-                        )
-                    # 품질 자동 체크
-                    qr = analyze_unit_quality(check_text)
-                    # v3.15.1 — 앞 Unit들과의 교차 반복 진단을 합류시킨다
-                    _cross = analyze_cross_unit_repetition(unit_no, check_text)
-                    _sigpos = check_closing_signature_position(
-                        unit_no, check_text, all_blueprints_text
-                    )
-                    if _cross or _sigpos:
-                        qr["issues"] = list(qr.get("issues", [])) + _sigpos + _cross
-                    st.session_state["quality_report"] = qr
-                    # Unit 요약 자동 생성
-                    summary = generate_unit_summary(unit_no, check_text)
-                    if summary:
-                        if "unit_summaries" not in st.session_state:
-                            st.session_state["unit_summaries"] = {}
-                        st.session_state["unit_summaries"][selected_unit] = summary
-                    # v3.15 M17 — 연속성 상태 원장 생성
-                    generate_continuity_ledger(unit_no, check_text)
-                    # 캐릭터 등장 추적
-                    track_characters(selected_unit, check_text)
-
-                    # v3.18.3 — 결과 요약을 남기고 화면을 새로 그린다.
-                    # 상단 '진행 현황'과 Unit 선택 상자(✅/⬜)는 생성 버튼보다 위에서
-                    # 먼저 그려지므로, 새로 그리지 않으면 방금 만든 Unit이
-                    # 계속 '미완료 · 다음: UNIT n 원고 생성'으로 보였다.
-                    _incomplete = is_incomplete_text(check_text, unit_no)
-                    _notes = []
-                    if _slog:
-                        _notes.append("본문 정리: " + " / ".join(_slog))
-                    if _title_note:
-                        _notes.append(_title_note)
-                    if _gen_meta["tries"]:
-                        _notes.append(
-                            f"BJND 기준 초과로 자동 재생성 {_gen_meta['tries']}회를 시도했고, "
-                            f"그중 가장 나은 '{_gen_meta['chosen']}'을 저장했습니다."
-                        )
-                    if _incomplete:
-                        _notes.append("원고가 아직 짧거나 끝맺음이 미완성일 수 있습니다. 5-2 다시 쓰기나 재생성을 권장합니다.")
-                    if qr.get("issues"):
-                        _notes.append("남은 품질 경고는 아래 '품질 리포트'에서 확인하세요. 수정 여부는 작가가 판단합니다.")
-                    st.session_state["unit_gen_report"] = {
-                        "unit": selected_unit,
-                        "ok": not _incomplete,
-                        "headline": (
-                            f"UNIT {unit_no:02d} 원고 생성 완료 · 저장됨 "
-                            f"({len(check_text):,}자, 채택: {_gen_meta['chosen']})"
-                        ),
-                        "notes": _notes,
-                        "details": _gen_meta["details"] if _gen_meta["tries"] else [],
-                    }
-                    st.rerun()
+                # v3.19.0 — 한 번에 다 돌리지 않는다. 작업만 등록하고
+                # run_unit_job_step()이 'API 호출 1회 = 실행 1회'로 이어서 진행한다.
+                st.session_state.pop("unit_gen_report", None)
+                st.session_state[UNIT_JOB_KEY] = {
+                    "unit": selected_unit,
+                    "phase": "gen",
+                    "attempt": 0,
+                    "max_retries": int(st.session_state.get("auto_regen_max", AUTO_REGEN_MAX_RETRIES)),
+                    "hint": "",
+                    "cand_text": "",
+                    "details": [],
+                    "chosen": "",
+                    "tries": 0,
+                    "best_rank": None,
+                    "best_violations": {},
+                    "best_should_regen": False,
+                    "starts": {},
+                }
+                st.rerun()
 
     with draft_col2:
         # ── v3.16.3 · 이 Unit 처음부터 다시 쓰기 ──
@@ -4397,6 +4479,15 @@ else:
         st.markdown(
             '<div class="small-meta">UNIT 12는 본편을 반드시 마무리합니다. UNIT 13은 선택형 에필로그입니다.</div>',
             unsafe_allow_html=True,
+        )
+        # v3.19.0 — 자동 재생성 횟수를 작가가 고른다 (시간·크레딧 조절)
+        st.selectbox(
+            "BJND 자동 재생성 (최대)",
+            [0, 1, 2],
+            index=[0, 1, 2].index(min(AUTO_REGEN_MAX_RETRIES, 2)),
+            key="auto_regen_max",
+            format_func=lambda n: "끄기 (1차본만)" if n == 0 else f"{n}회",
+            help="기준 초과 시 다시 써 보는 횟수입니다. 1회마다 API 호출 1~2번과 몇 분이 더 듭니다.",
         )
 
 current_draft = st.session_state["unit_drafts"].get(selected_unit, "")

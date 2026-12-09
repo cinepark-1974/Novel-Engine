@@ -3,6 +3,10 @@
 # prompt.py — v3.0 Full Upgrade
 # 2026-04-24
 #
+# v3.19.0 (2026-12-09) — Unit 생성 단계 분할 실행 (룰셋 변경 없음):
+#   신규 M 모듈 없음. 집필 룰 본문 변경 없음. main.py 실행 구조만 변경.
+#   (상세는 main.py 헤더 v3.19.0 항목 참조)
+#
 # v3.18.3 (2026-12-09) — Unit 생성 결과 표시 개선 (UI 버그 수정, 룰셋 변경 없음):
 #   신규 M 모듈 없음. 집필 룰 본문 변경 없음. (상세는 main.py 헤더 v3.18.3 항목 참조)
 #
@@ -4304,9 +4308,9 @@ Punch 규칙: {r['punch_rule']}
 #              구분해 '해야 하는 순서'와 '필요할 때 쓰는 도구'를 갈랐다.
 #            ③ Chapter 1 4단계 진행 표시 추가 (✅/⬜ 체크라인).
 #            ④ STEP 2·3·4·5·6 헤더에 실행 순서 한 줄 안내 추가.
-NOVEL_ENGINE_VERSION = "v3.18.3"
+NOVEL_ENGINE_VERSION = "v3.19.0"
 NOVEL_ENGINE_BUILD_DATE = "2026-12-09"
-NOVEL_ENGINE_VERSION_TAG = "v3.18.3 / 2026-12-09 / Unit 생성 직후 진행 현황 즉시 반영 + 결과 요약 명확화"
+NOVEL_ENGINE_VERSION_TAG = "v3.19.0 / 2026-12-09 / Unit 생성 단계 분할 실행 — 연결 끊김에도 이어서 진행"
 
 def get_novel_engine_version_info() -> str:
     """Novel Engine v3.0 메타 정보."""

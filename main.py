@@ -251,6 +251,31 @@ from typing import Optional, List
 #        재부착, 총 API 호출 1회·시작 횟수 1 확인.
 #   ★ 실행 구조만 바꿨다. 본문은 건드리지 않는다(규칙 7). ★
 #
+# v3.20.0 (2026-12-09) — 엔진 운용 진단 반영: 원고 퀄리티·UI·오류 (기능 추가)
+#   [실증] 《폭설 산장의 네 여자》 UNIT 04~12를 엔진 규칙대로 집필하며 확인한 문제.
+#   1. quality_checks.py 신설 — BJND 임계치·진단 정규식·analyze_unit_quality()·
+#      check_closing_signature_position()을 옮겼다. Streamlit 비의존이라
+#      실제 JSON으로 단독 테스트 가능. main.py는 같은 이름으로 import한다.
+#   2. 정규식 오탐 3종 — 비유('반듯' 제외·'마치…처럼'은 한 문장 안), 현재형(대사 제외·
+#      '~것이다.' 추측 종결 제외), 창밖('내려다보'는 같은 문장에 창·유리가 있을 때만).
+#   3. 임계치 분량 비례 — 7,000자 초과 Unit만 '있었다·것이었다·대사 태그·신체 반응·
+#      비유' 한도를 비례 상향. 짧은 Unit은 기존과 동일(느슨해지지 않음).
+#   4. 품질 리포트 '📍 위치 보기' — 지표별 해당 문장과 문단 번호.
+#   5. M22 SCENE-FIRST — 분량 부족 시 내면 해석이 아니라 장면을 더하라는 규칙을
+#      집필·확장 프롬프트에 주입. 대사 비중·해석 문장 비중 진단(잠정 기준, low).
+#   6. M23 DEVICE LEDGER — 12 Unit 전체에서 반복된 동작·비유를 모아 다음 Unit
+#      프롬프트에 금지 목록으로 주입. 화면에 원장 표시.
+#   7. 앞 Unit 겹침 경고 — '보이지 않았다' 류 흔한 어구와 인물 이름 시작 어구 제외.
+#   8. Closing Signature 검사 — 집필 지시가 '문장 복제 금지'라 정확 일치만 보면
+#      오탐. 정확 일치가 없으면 핵심어가 가장 많이 겹치는 문장 위치로 판정하고,
+#      닮은 문장도 없으면 ℹ️ 안내로 낮춘다.
+#   9. 진행 현황 박스 — 회차 제목 부제 누락 경고 + [설계안 제목으로 부제 채우기]
+#      버튼(메타데이터만 수정), 설계안 중복 제목 경고.
+#   [실행 시간] API 호출 수·토큰 상한 변경 없음. 집필 프롬프트에 M22 블록과 M23 목록
+#     (합계 약 1,500자)이 늘고, 설계안 이론 메모 제거로 그 이상 줄어든다(실측 UNIT 12
+#     프롬프트 설계 참고분 29,510→21,350자). 검사 함수는 로컬 계산이라 체감 시간 없음.
+#   ★ 모든 진단은 본문을 고치지 않는다(규칙 7). 설계안 원본도 그대로 둔다. ★
+#
 # © 2026 BLUE JEANS PICTURES. All rights reserved.
 # ─────────────────────────────────────────────────────────────
 
@@ -408,100 +433,18 @@ MAX_TOKENS_EXTRACT = 32000    # STEP 0 JSON 추출 (가장 긴 출력)
 # v3.3.3: 16000도 부족한 사례가 있어 32000으로 재상향.
 MAX_TOKENS_EXTRACT = 32000
 
-# v3.0 M1: BJND Scene Enforcer 임계치 (사전 차단 + 자동 재생성 트리거)
-BJND_THRESHOLDS = {
-    "있었다": 10,        # v2.5는 15 → v3.0은 10 (강화)
-    "것이었다": 2,       # v2.5는 3 → v3.0은 2 (강화)
-    "대사태그": 12,      # 말했다+물었다+대답했다 합계
-    "마치처럼": 1,       # "마치~처럼"/"~듯했다"/"~같았다" 합계
-    "현재형": 3,         # 현재형 종결 (치명적)
-    "계량수치": 2,       # v3.12 M15 — 숫자+계량단위 / 소수점 (서술문)
-    # v3.15 신규 진단 지표
-    "신체반응": 6,       # 손끝·심장·등골·목덜미 등 신체 반응 어휘 (M11 보강)
-    "기억오류": 1,       # "~하지는 않았다" 류 감정 라벨링·기억 오류 장치 (M18)
-    "회상마커": 3,       # Chapter 1 회상 진입 마커 (M12 / Stage B 회상 금지)
-    # v3.17 신규 진단 지표 — M21 AI-TELL SCANNER + M1 연속종결 보강
-    # 작가 코퍼스(시크릿퀸·감각구역) 실측으로 임계치를 산출했다.
-    "대명사과밀": 2,     # 한 서술 문단당 '그녀/그가/그의…' 3회+ 시 경고 (M21)
-    #                     실측: 두 작품 모두 문단당 2회+가 0.8%, 3회는 시크릿퀸 전체 1건.
-    "파편과밀": 0,       # 한 서술 문단이 '절반 이상 6자 이하 파편'이면 1건으로 카운트 (M21)
-    #                     실측: 정상 파편율 5%대. 문단 절반이 파편이면 AI 리듬 공식.
-    "연속종결": 8,       # '~았/었/였다' 종결이 한 문단에서 8회 초과 연속(=9연속+) 시 경고 (M1 보강)
-    #                     실측: 두 작품 모두 최대 연속이 정확히 8. 작가는 8까지 의도적으로 쓴다.
-    #                     실측 상한(8)을 정상으로 보고 그 초과(9+)만 잡아 오탐 0 달성.
-    #                     (초기값 5는 작가 원고 4/24 오탐 → 실측 반영해 8로 상향)
-}
-
-AUTO_REGEN_MAX_RETRIES = 2  # v3.15 — 1회로는 임계치 초과가 통과되는 사례가 있어 2회로 상향
-
-# v3.15 신규 진단 정규식
-# ① 신체 반응 어휘 — 같은 부위로만 감정을 번역하는 클리셰 반복 감지.
-#    실측: 《사랑한다고 했잖아》 UNIT 01·02에서 "손끝" 10회, 심장 비유 중복.
-BODY_REACTION_RE = re.compile(
-    r"(손끝|손가락 끝|심장|가슴이 (?:쿵|철렁)|늑골|갈비뼈|등골|등이 (?:서늘|차가)|"
-    r"목덜미|뒷목|숨이 (?:막|멎)|어깨가 (?:굳|움츠))"
+# v3.20.0 — BJND 임계치·진단 정규식·원고 검사 함수는 quality_checks.py로 옮겼다.
+#   main.py는 불러오는 순간 화면을 그려서 검사 함수를 따로 시험할 수 없었다.
+#   이름은 그대로 import하므로 아래 코드는 바뀌지 않는다.
+from quality_checks import (
+    BJND_THRESHOLDS, AUTO_REGEN_MAX_RETRIES,
+    BODY_REACTION_RE, NARRATOR_LABEL_RE, FLASHBACK_MARKER_RE, PRONOUN_3RD_RE,
+    PAST_ENDING_RE, _DIALOGUE_LEAD_RE, _QUOTE_SPAN_RE,
+    METRIC_UNIT_RE, METRIC_DECIMAL_RE, METRIC_SCAN_RE, METRIC_SCAN_SKIP_KEYS,
+    analyze_unit_quality, check_closing_signature_position, cross_unit_repetition,
+    build_device_ledger, check_chapter_title_issues,
 )
-# ② 감정 라벨링 / 기억 오류 장치 — 서술자가 독자에게 정답을 짚어주는 구문.
-#    강력한 장치지만 반복되면 기법이 노출된다. Unit당 1회까지.
-NARRATOR_LABEL_RE = re.compile(
-    r"(?:이라고|라고|으로)?\s*(?:이름 붙이지|명명하지|따져보지|묻지|생각하지|"
-    r"헤아리지|의심하지|확인하지)\s*(?:는)?\s*않았다"
-)
-# ③ Chapter 1 회상 진입 마커 — Stage B는 회상 절대 금지, Chapter 1 전체도 30% 제한.
-FLASHBACK_MARKER_RE = re.compile(
-    r"(지난(?:달|주|해|번)에도|그때도|어릴 때|어린 시절|처음 만났을 때|"
-    r"몇 년 전|넉 달 전|반년 전|작년|재작년|그 무렵|예전에|한때)"
-)
-
-# ④ v3.17 M21 AI-TELL — 3인칭 대명사 (영어 he/she 직역 번역투).
-#    실측 배경: 작가 서술은 대명사 대신 인명·직함을 쓴다.
-#    시크릿퀸 문단당 평균 0.12회, 감각구역 0.08회. 2회+ 문단은 둘 다 0.8%.
-#    AI 초안은 한 문단에 "그녀의 손목을… 그의 손아귀는… 그가 당겼다"처럼 몰린다.
-#    ※ 대사 안('~'/"~")은 제외하고 서술만 센다. 대사에서는 대명사가 자연스럽다.
-PRONOUN_3RD_RE = re.compile(r"(그녀|그가|그의|그를|그는|그에게)")
-
-# ⑤ v3.17 M21 AI-TELL — 서술 종결 '~았/었/였다' 판별 (연속종결 측정용).
-#    문장 끝(구두점·따옴표 앞)의 단순과거 종결만 잡는다.
-PAST_ENDING_RE = re.compile(r"(?:았|었|였)다$")
-
-# 대사 문단 판별 — 큰따옴표/작은따옴표/대시로 시작하면 대사 주도 문단.
-_DIALOGUE_LEAD_RE = re.compile(r'^\s*[\u201c\u201d"\u2018\u2019\'\-\u2014]')
-# 문장 안의 따옴표 인용 구간 — 대명사 카운트에서 제외하기 위해 제거용.
-_QUOTE_SPAN_RE = re.compile(r'[\u201c"][^\u201d"]*[\u201d"]|[\u2018\'][^\u2019\']*[\u2019\']')
-
-# v3.12 M15 / v3.13 M15-B — 계량 수치 감지 정규식
-# 본문 검사(analyze_unit_quality)와 자료 스캔(scan_metric_expressions)의
-# 기준이 다르다. 자료의 %는 장르 배합 비중 같은 집필 지시이고,
-# 순수 소수점은 엔진 버전·단서 강도 표기라서 자료 스캔에서 제외한다.
-#
-# 단위를 3군으로 나눈다.
-#   A군 긴 단위  — 숫자와 단위 사이 공백 허용 (충돌 위험 없음)
-#   B군 기호 단위 — 공백 불허 (168cm 형태)
-#   C군 1글자 단위 — 공백 불허 + 뒤 조사 화이트리스트
-#     ("Unit 10은 … 도균" 에서 '10 도'를 잡는 오탐을 막는다)
-_METRIC_A = r"센티미터|센티|밀리미터|밀리|센치|미터|킬로그램|킬로|그램|리터|밀리리터|인치|피트|야드"
-_METRIC_B = r"㎝|㎜|cm|mm|㎏|kg|㎖|ml|평"
-_METRIC_B_PCT = r"퍼센트|프로|%"
-_METRIC_C = r"도|초|박"
-_METRIC_C_TAIL = r"(?=$|[^가-힣]|까지|씩|간|가|를|은|는|의|로|만|나|짜리|어긋)"
-
-# 본문용 — % 포함
-METRIC_UNIT_RE = (
-    rf"\d+(?:\.\d+)?\s*(?:{_METRIC_A})"
-    rf"|\d+(?:\.\d+)?(?:{_METRIC_B}|{_METRIC_B_PCT})"
-    rf"|\d+(?:\.\d+)?(?:{_METRIC_C}){_METRIC_C_TAIL}"
-)
-METRIC_DECIMAL_RE = r"\d+\.\d+"
-
-# 자료용 — % 제외, 순수 소수점 제외 (설계 지시·버전 표기 오탐 차단)
-METRIC_SCAN_RE = (
-    rf"\d+(?:\.\d+)?\s*(?:{_METRIC_A})"
-    rf"|\d+(?:\.\d+)?(?:{_METRIC_B})"
-    rf"|\d+(?:\.\d+)?(?:{_METRIC_C}){_METRIC_C_TAIL}"
-)
-
-# 자료 스캔에서 건너뛸 Creator JSON 키 (메타데이터·식별자)
-METRIC_SCAN_SKIP_KEYS = ("version", "engine", "_meta", "_id", "id", "score", "ratio")
+from prompt import build_device_ledger_block
 
 UNIT_TARGET_LENGTHS = {
     1: 7000, 2: 7000, 3: 8000,
@@ -1127,343 +1070,7 @@ def is_incomplete_text(text: str, unit_no: int) -> bool:
 # ─────────────────────────────────────
 # 품질 자동 체크 (생성 후 즉시 경고) — v3.0 M1 BJND Scene Enforcer 연동
 # ─────────────────────────────────────
-def analyze_unit_quality(text: str) -> dict:
-    """생성된 Unit 원고의 품질 문제를 자동 감지한다.
-    v3.0: BJND 임계치 강화 + 자동 재생성용 violations 구조화 반환.
-
-    Returns:
-        {
-            "issues": [경고 문자열 리스트 — UI 표시용],
-            "stats": {지표명: 값},
-            "violations": {지표키: {count, threshold, severity}},  # v3.0 신규
-            "should_regenerate": bool,  # v3.0 신규 — 자동 재생성 트리거 여부
-        }
-    """
-    import re
-    if not text or not text.strip():
-        return {"issues": [], "stats": {}, "violations": {}, "should_regenerate": False}
-
-    issues = []
-    stats = {}
-    violations = {}  # v3.0 신규: 재생성 트리거용
-
-    # ── 종결어미 반복 (v3.0: "있었다" 15→10, "것이었다" 3→2) ──
-    cnt_isseotda = len(re.findall(r"있었다", text))
-    cnt_geosieotda = len(re.findall(r"것이었다", text))
-    stats["있었다"] = cnt_isseotda
-    stats["것이었다"] = cnt_geosieotda
-
-    if cnt_isseotda > BJND_THRESHOLDS["있었다"]:
-        issues.append(f"⚠️ '있었다' {cnt_isseotda}회 — {BJND_THRESHOLDS['있었다']}회 이하로 줄이세요. 구체 동사로 대체.")
-        violations["있었다"] = {
-            "count": cnt_isseotda,
-            "threshold": BJND_THRESHOLDS["있었다"],
-            "severity": "high",
-        }
-    if cnt_geosieotda > BJND_THRESHOLDS["것이었다"]:
-        issues.append(f"⚠️ '것이었다' 해설체 {cnt_geosieotda}회 — {BJND_THRESHOLDS['것이었다']}회 이하로.")
-        violations["것이었다"] = {
-            "count": cnt_geosieotda,
-            "threshold": BJND_THRESHOLDS["것이었다"],
-            "severity": "high",
-        }
-
-    # ── 대사 태그 반복 ──
-    cnt_said = len(re.findall(r"말했다", text))
-    cnt_asked = len(re.findall(r"물었다", text))
-    cnt_answered = len(re.findall(r"대답했다", text))
-    tag_total = cnt_said + cnt_asked + cnt_answered
-    stats["대사태그 합계"] = tag_total
-    if tag_total > BJND_THRESHOLDS["대사태그"]:
-        issues.append(f"⚠️ 대사 태그(말했다/물었다/대답했다) {tag_total}회 — 행동 태그로 대체하세요.")
-        violations["대사태그"] = {
-            "count": tag_total,
-            "threshold": BJND_THRESHOLDS["대사태그"],
-            "severity": "medium",
-        }
-
-    # ── "마치 ~처럼" / "~듯했다" / "~같았다" 반복 (v3.0 신규) ──
-    cnt_macheoreom = len(re.findall(r"마치\s*.*?처럼", text))
-    cnt_deuthaetda = len(re.findall(r"듯했다|듯이", text))
-    cnt_gatatda = len(re.findall(r"같았다", text))
-    simile_total = cnt_macheoreom + cnt_deuthaetda + cnt_gatatda
-    stats["비유 패턴"] = simile_total
-    # 문단 단위는 정확 측정이 어려우니, Unit 전체에서 Unit당 약 1문단 1회 기준으로 임계
-    # 4개 문단당 1개 정도가 리미트 → 대략 Unit 분량 기준 6~8회까지 허용
-    if simile_total > 8:
-        issues.append(f"⚠️ '마치 ~처럼/듯했다/같았다' 합계 {simile_total}회 — 비유 과잉.")
-        violations["마치처럼"] = {
-            "count": simile_total,
-            "threshold": 8,
-            "severity": "medium",
-        }
-
-    # ── 장면 반복 ──
-    cnt_phone = len(re.findall(r"전화|휴대폰이|진동했다|문자|메시지가", text))
-    cnt_window = len(re.findall(r"창밖|창 밖|유리창|내려다보", text))
-    cnt_elevator = len(re.findall(r"엘리베이터|로비를|현관을", text))
-    stats["전화/메시지"] = cnt_phone
-    stats["창밖 묘사"] = cnt_window
-    if cnt_phone > 4:
-        issues.append(f"⚠️ 전화/메시지 장면 {cnt_phone}회 — 대면/발견/관찰로 대체하세요.")
-        violations["전화"] = {"count": cnt_phone, "threshold": 4, "severity": "medium"}
-    if cnt_window > 3:
-        issues.append(f"⚠️ '창밖' 묘사 {cnt_window}회 — 다른 방식으로 인물 내면을 쓰세요.")
-        violations["창밖"] = {"count": cnt_window, "threshold": 3, "severity": "low"}
-    if cnt_elevator > 2:
-        issues.append(f"⚠️ 엘리베이터/로비 {cnt_elevator}회 — 이동 묘사를 줄이세요.")
-        violations["엘리베이터"] = {"count": cnt_elevator, "threshold": 2, "severity": "low"}
-
-    # ── 시제 체크 (v3.0: 치명적) ──
-    present_patterns = re.findall(
-        r"(?:한다|된다|이다|간다|온다|본다|듣는다|만든다|열린다|닫힌다|울린다|채운다|넣는다|흐른다)\.",
-        text,
-    )
-    cnt_present = len(present_patterns)
-    stats["현재형 종결"] = cnt_present
-    if cnt_present > BJND_THRESHOLDS["현재형"]:
-        issues.append(f"🚨 현재형 종결어미 {cnt_present}회 감지 — 소설은 과거형(~했다)으로 써야 합니다!")
-        violations["현재형"] = {
-            "count": cnt_present,
-            "threshold": BJND_THRESHOLDS["현재형"],
-            "severity": "critical",
-        }
-
-    # ── 계량 수치 (v3.12 M15 Metric Precision Ban) ──
-    # ① 숫자 + 계량 단위  ② 소수점 숫자
-    # 사회적 단위(년·월·일·시·분·원·억·만·명·개·번·층·살·회·화)는 제외한다.
-    metric_unit_hits = re.findall(METRIC_UNIT_RE, text)
-    decimal_hits = re.findall(METRIC_DECIMAL_RE, text)
-    # 중복 계산 방지 — 소수점이 계량 단위와 함께 잡힌 경우는 한 번만 센다
-    metric_total = len(set(metric_unit_hits)) + max(
-        0, len(decimal_hits) - sum(1 for h in metric_unit_hits if "." in h)
-    )
-    stats["계량 수치"] = metric_total
-    if metric_total > BJND_THRESHOLDS["계량수치"]:
-        sample = ", ".join(list(dict.fromkeys(metric_unit_hits + decimal_hits))[:4])
-        issues.append(
-            f"🚨 계량 수치 {metric_total}회 감지 ({sample}) — "
-            f"서술문의 계량 단위·소수점은 금지입니다. "
-            f"몸의 단위(손끝·한 뼘·한 박자)나 비교로 치환하세요."
-        )
-        violations["계량수치"] = {
-            "count": metric_total,
-            "threshold": BJND_THRESHOLDS["계량수치"],
-            "severity": "high",
-        }
-
-    # ── 접속부사 과잉 ──
-    cnt_conj = len(re.findall(r"(?:그러나|하지만|그리고|또한|그래서|따라서)", text))
-    stats["접속부사"] = cnt_conj
-    if cnt_conj > 15:
-        issues.append(f"⚠️ 접속부사 {cnt_conj}회 — 접속부사 없이 문장을 병치하세요.")
-        violations["접속부사"] = {"count": cnt_conj, "threshold": 15, "severity": "low"}
-
-    # ── 같은 행동 반복 ──
-    action_patterns = [
-        (r"포크를 내려놓", "포크를 내려놓"),
-        (r"잔을 내려놓", "잔을 내려놓"),
-        (r"눈을 감", "눈을 감"),
-        (r"한숨을 쉬", "한숨을 쉬"),
-        (r"고개를 끄덕", "고개를 끄덕"),
-        (r"고개를 저", "고개를 저"),
-    ]
-    for pattern, label in action_patterns:
-        cnt = len(re.findall(pattern, text))
-        if cnt >= 3:
-            issues.append(f"⚠️ '{label}' {cnt}회 반복 — 같은 동작을 줄이세요.")
-
-    # ── 분량 ──
-    stats["총 글자수"] = len(text)
-
-    # ══════════════════════════════════════════════════════
-    # v3.15 신규 진단 지표 3종
-    # ══════════════════════════════════════════════════════
-
-    # ① 신체 반응 어휘 반복 (M11 보강)
-    #    실측 배경: 《사랑한다고 했잖아》 UNIT 01에서 "손끝" 7회,
-    #    UNIT 02에서 3회. "손끝이 차가웠다/굳었다/얼어붙었다"가 한 Unit 안에서 돌았다.
-    #    "심장이 늑골을 두드렸다"(01) ↔ "심장이 갈비뼈를 쳤다"(02)처럼
-    #    같은 비유를 부위 이름만 바꿔 재사용하는 사고도 여기서 잡는다.
-    body_hits = BODY_REACTION_RE.findall(text)
-    cnt_body = len(body_hits)
-    stats["신체반응 어휘"] = cnt_body
-    if cnt_body > BJND_THRESHOLDS["신체반응"]:
-        # 어떤 어휘가 몰렸는지 상위 3개를 함께 보여준다.
-        top = sorted(
-            {w: body_hits.count(w) for w in set(body_hits)}.items(),
-            key=lambda kv: -kv[1],
-        )[:3]
-        detail = ", ".join(f"{w} {c}회" for w, c in top)
-        issues.append(
-            f"⚠️ 신체 반응 어휘 {cnt_body}회 ({detail}) — "
-            f"{BJND_THRESHOLDS['신체반응']}회 이하로. 감정을 같은 부위로만 번역하지 마세요."
-        )
-        violations["신체반응"] = {
-            "count": cnt_body,
-            "threshold": BJND_THRESHOLDS["신체반응"],
-            "severity": "medium",
-        }
-
-    # ② 감정 라벨링 / 기억 오류 장치 (M18)
-    #    "위화감이라고 이름 붙이지는 않았다", "그 차이가 어디서 오는지 따져보지 않았다"
-    #    — 그루밍 서사에서 강력한 장치지만 반복되면 서술자가 독자에게
-    #    정답을 짚어주는 개입이 된다.
-    cnt_label = len(NARRATOR_LABEL_RE.findall(text))
-    stats["서술자 라벨링"] = cnt_label
-    if cnt_label > BJND_THRESHOLDS["기억오류"]:
-        issues.append(
-            f"⚠️ 서술자 라벨링 구문 {cnt_label}회 — "
-            f"{BJND_THRESHOLDS['기억오류']}회까지. 반복하면 기법이 노출됩니다. (M18)"
-        )
-        violations["기억오류"] = {
-            "count": cnt_label,
-            "threshold": BJND_THRESHOLDS["기억오류"],
-            "severity": "medium",
-        }
-
-    # ③ 회상 진입 마커 (M12 / Chapter 1 Stage B 회상 금지)
-    #    Chapter 1은 현재 시간대만 다루는데 "지난달에도 그랬다"류 회상 블록이
-    #    Stage B에 들어간 사례가 있었다. 카운터가 없어 감지되지 않았다.
-    cnt_fb = len(FLASHBACK_MARKER_RE.findall(text))
-    stats["회상 마커"] = cnt_fb
-    if cnt_fb > BJND_THRESHOLDS["회상마커"]:
-        issues.append(
-            f"⚠️ 회상 진입 마커 {cnt_fb}회 — 회상이 Unit 분량의 30%를 넘지 않는지 "
-            f"확인하세요. Chapter 1이면 회상 자체를 재검토하세요. (M12)"
-        )
-        violations["회상마커"] = {
-            "count": cnt_fb,
-            "threshold": BJND_THRESHOLDS["회상마커"],
-            "severity": "low",
-        }
-
-    # ④ 잔여 마커 검출 (v3.15) — 본문 중간 '끝.' / 마크다운 잔재
-    #    Stage A·B가 '끝.'을 출력해 병합본 한가운데에 박힌 사고,
-    #    첫 줄이 **"대사"** 형태로 나간 사고를 표면화한다.
-    stray_end = len(re.findall(r"(?<!\A)^\s*끝\.\s*$", text.strip(), re.M))
-    # 마지막 줄의 '끝.'은 정상(Unit 12/13)이므로 제외
-    if text.strip().endswith("끝.") and stray_end > 0:
-        stray_end -= 1
-    cnt_md = len(re.findall(r"\*\*|^#{1,6}\s|^---\s*$", text, re.M))
-    stats["잔여 마커"] = stray_end + cnt_md
-    if stray_end > 0 or cnt_md > 0:
-        parts = []
-        if stray_end:
-            parts.append(f"본문 중간 '끝.' {stray_end}개")
-        if cnt_md:
-            parts.append(f"마크다운 기호 {cnt_md}개")
-        issues.append(
-            "⚠️ 잔여 마커 검출 — " + " / ".join(parts) +
-            ". [본문 정리] 버튼으로 제거할 수 있습니다."
-        )
-        violations["잔여마커"] = {
-            "count": stray_end + cnt_md,
-            "threshold": 0,
-            "severity": "low",
-        }
-
-    # ══════════════════════════════════════════════════════
-    # v3.17 M21 AI-TELL SCANNER — "AI가 썼네" 신호 진단 (진단 전용)
-    # ══════════════════════════════════════════════════════
-    # 작가 코퍼스(시크릿퀸·감각구역) 실측 기반. 세 지표 모두 severity="medium"
-    # 이하로 두어 자동 재생성은 트리거하지 않는다. 판단은 작가에게 맡긴다. (작업 규칙 7)
-    #
-    # 문단 단위로 본다. 서술 문단만 세고, 대사 주도 문단은 건너뛴다.
-    _paras = [p for p in text.split("\n") if p.strip()]
-    _narr_paras = [p for p in _paras if not _DIALOGUE_LEAD_RE.match(p)]
-
-    # ① 대명사 과밀 (M21) — 서술 문단당 3회+ (임계 2 초과)
-    pron_over_paras = []   # (문단 앞부분, 대명사 수)
-    pron_grand_total = 0
-    for p in _narr_paras:
-        body = _QUOTE_SPAN_RE.sub("", p)   # 문단 안 인용 대사 제거
-        c = len(PRONOUN_3RD_RE.findall(body))
-        pron_grand_total += c
-        if c > BJND_THRESHOLDS["대명사과밀"]:
-            pron_over_paras.append((p.strip()[:22], c))
-    stats["3인칭 대명사(서술)"] = pron_grand_total
-    if pron_over_paras:
-        worst = max(pron_over_paras, key=lambda x: x[1])
-        issues.append(
-            f"⚠️ 3인칭 대명사 과밀 — {len(pron_over_paras)}개 문단에서 "
-            f"'그녀/그가/그의'가 문단당 3회 이상 (최다 {worst[1]}회: \"{worst[0]}…\"). "
-            f"작가 문체는 대명사 대신 인명·직함을 씁니다. 이 몰림이 가장 강한 AI 신호입니다."
-        )
-        violations["대명사과밀"] = {
-            "count": len(pron_over_paras),
-            "threshold": 0,
-            "severity": "medium",
-        }
-
-    # ② 파편 문장 과밀 (M21) — 한 문단의 절반 이상이 6자 이하 파편
-    frag_over_paras = []
-    for p in _narr_paras:
-        body = _QUOTE_SPAN_RE.sub("", p).strip()
-        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", body) if s.strip()]
-        if len(sents) < 4:          # 문장 3개 이하 짧은 문단은 판단 보류(오탐 방지)
-            continue
-        frag = sum(1 for s in sents if len(s.replace(" ", "")) <= 6)
-        if frag >= len(sents) / 2:  # 절반 이상이 파편
-            frag_over_paras.append((p.strip()[:22], frag, len(sents)))
-    stats["파편 과밀 문단"] = len(frag_over_paras)
-    if frag_over_paras:
-        w = frag_over_paras[0]
-        issues.append(
-            f"⚠️ 파편 문장 과밀 — {len(frag_over_paras)}개 문단이 절반 이상 짧은 파편 "
-            f"(예: \"{w[0]}…\" {w[2]}문장 중 {w[1]}개 파편). "
-            f"파편 리듬 자체는 좋지만, 문단 전체가 파편 공식이면 기계적으로 읽힙니다."
-        )
-        violations["파편과밀"] = {
-            "count": len(frag_over_paras),
-            "threshold": BJND_THRESHOLDS["파편과밀"],
-            "severity": "low",
-        }
-
-    # ③ 연속 종결 '~았/었/였다' (M1 보강) — 한 문단에서 6연속+
-    seq_over_paras = []
-    for p in _narr_paras:
-        body = _QUOTE_SPAN_RE.sub("", p).strip()
-        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", body) if s.strip()]
-        cur = maxrun = 0
-        for s in sents:
-            tail = s.rstrip('.!?"\u201d\'\u2019 ')
-            if PAST_ENDING_RE.search(tail):
-                cur += 1
-                maxrun = max(maxrun, cur)
-            else:
-                cur = 0
-        if maxrun > BJND_THRESHOLDS["연속종결"]:
-            seq_over_paras.append((p.strip()[:22], maxrun))
-    stats["최대 연속 '~었다'"] = max((m for _, m in seq_over_paras), default=0)
-    if seq_over_paras:
-        worst = max(seq_over_paras, key=lambda x: x[1])
-        issues.append(
-            f"⚠️ '~았/었/였다' 종결 {worst[1]}연속 — "
-            f"(\"{worst[0]}…\") 종결어미가 단조롭게 반복됩니다. "
-            f"중간에 명사 종결·현재 감각·짧은 대사로 리듬을 끊으세요. (M1 보강)"
-        )
-        violations["연속종결"] = {
-            "count": worst[1],
-            "threshold": BJND_THRESHOLDS["연속종결"],
-            "severity": "medium",
-        }
-
-    # v3.0 신규: 자동 재생성 트리거 판정
-    # severity가 "critical" 또는 "high"인 violation이 있으면 재생성 대상
-    # ★ M21 지표는 medium/low라 재생성을 트리거하지 않는다 — 진단만 한다. ★
-    should_regenerate = any(
-        v.get("severity") in ("critical", "high")
-        for v in violations.values()
-    )
-
-    return {
-        "issues": issues,
-        "stats": stats,
-        "violations": violations,
-        "should_regenerate": should_regenerate,
-    }
-
+# v3.20.0 — analyze_unit_quality()는 quality_checks.py로 이동.
 
 # =====================================================================
 # v3.15 — 본문 정리기 (후처리)
@@ -1652,6 +1259,16 @@ def build_retry_hint(violations: dict) -> str:
             lines.append(
                 f"- 접속부사 과잉: 이전 {count}회. 이번엔 10회 이하로. 문장 병치로 관계를 암시."
             )
+        elif key == "대사비중":
+            lines.append(
+                f"- 대사 비중: 이전 {count}% (잠정 기준 {threshold}% 미만). "
+                f"인물끼리 부딪히는 대면 장면을 설계안 사건 안에서 하나 이상 세워라. (M22)"
+            )
+        elif key == "해석과잉":
+            lines.append(
+                f"- 해석 문장: 이전 {count}% (잠정 기준 {threshold}% 초과). "
+                f"'…임을 알았다/깨달았다'로 의미를 설명하지 말고 장면으로 보여라. (M22)"
+            )
         else:
             lines.append(f"- {key}: 이전 {count}회 (임계 {threshold}회 초과). 감소 필요.")
 
@@ -1662,132 +1279,33 @@ def build_retry_hint(violations: dict) -> str:
 # ─────────────────────────────────────
 # Unit 요약 자동 생성
 # ─────────────────────────────────────
-def check_closing_signature_position(unit_no: int, text: str, blueprints_text: str) -> list:
-    """Closing Signature가 원고 끝에 있는지 검사한다. (v3.16.5)
+# v3.20.0 — check_closing_signature_position()은 quality_checks.py로 이동.
 
-    실제 사고 — UNIT 01 설계의 Closing Signature
-    "명함은 이틀 동안 그녀의 가방을 떠나지 않았다. 꺼내 보지도, 버리지도 못한 채."
-    가 원고 51% 지점에 나오고, 그 뒤로 49%가 더 이어졌다. 그 뒷부분은
-    설계상 다음 Unit이 다룰 내용이라, 1화가 2화 재료를 먹어버렸다.
-
-    ★ 진단만 한다. 본문은 자르지 않는다 (작업 규칙 7). ★
-    """
-    bp = extract_unit_blueprint(blueprints_text, unit_no)
-    if not bp or not text.strip():
-        return []
-    m = re.search(
-        r"Closing\s*Signature[^:：]*[:：]\s*[\"\u201c']?(.+?)[\"\u201d']?\s*$",
-        bp, re.M | re.I,
-    )
-    if not m:
-        return []
-    sig = m.group(1).strip().strip("*").strip()
-    # v3.18.1 — 설계안이 '**Closing Signature:** "문장"' 처럼 굵게 표기되면
-    # 앞뒤 따옴표가 지문에 섞여 원고에서 영영 못 찾는 오탐이 났다.
-    sig = sig.strip("\"'\u201c\u201d\u2018\u2019 ").strip()
-    if len(sig) < 8:
-        return []
-
-    # 시그니처 문장의 앞 12자를 지문으로 삼아 위치를 찾는다.
-    probe = re.sub(r"\s+", "", sig)[:12]
-    flat = re.sub(r"\s+", "", text)
-    idx = flat.find(probe)
-    if idx < 0:
-        return [
-            "⚠️ 설계안의 Closing Signature가 원고에서 발견되지 않습니다 — "
-            f"\"{sig[:40]}…\" (M19)"
-        ]
-    ratio = idx / max(len(flat), 1)
-    if ratio < 0.85:
-        tail = int((1 - ratio) * 100)
-        return [
-            f"🚨 Closing Signature가 원고 {int(ratio*100)}% 지점에 있습니다 — "
-            f"그 뒤로 {tail}%가 더 이어집니다. 설계상 이 Unit은 그 문장에서 "
-            "끝나야 합니다. 뒷부분은 다음 Unit의 재료일 수 있으니 검토하세요. (M19)"
-        ]
-    return []
 
 
 def analyze_cross_unit_repetition(unit_no: int, text: str, window: int = 3) -> list:
     """직전 Unit들과 겹치는 표현을 찾아낸다. (v3.15.1)
 
-    배경 — analyze_unit_quality()는 한 Unit 안의 반복만 본다.
-    실제 사고는 Unit을 건너뛰며 났다.
-      · "심장이 늑골을 두드렸다"(UNIT 01) ↔ "심장이 갈비뼈를 쳤다"(UNIT 02)
-        — 늑골과 갈비뼈는 같은 말이다. 부위 이름만 바꾼 동일 비유 재사용.
-      · "손끝이 차가웠다 / 굳었다 / 얼어붙었다"가 두 Unit에 걸쳐 반복.
-    독자는 Unit 경계를 의식하지 않으므로, 이어 읽으면 즉시 눈에 걸린다.
-
+    v3.20.0 — 본체는 quality_checks.cross_unit_repetition()로 옮겼다.
+    여기서는 session_state의 원고와 등장인물 이름(겹침 제외용)만 넘긴다.
     ★ 진단만 한다. 본문은 고치지 않는다 (작업 규칙 7). ★
-
-    Args:
-        unit_no: 검사 대상 Unit 번호
-        text: 검사 대상 Unit 본문
-        window: 몇 개 앞 Unit까지 대조할지
-
-    Returns:
-        경고 문자열 리스트
     """
-    if not text or not text.strip():
-        return []
-
     drafts = st.session_state.get("unit_drafts", {}) or {}
-    prev_texts = []
-    for n in range(int(unit_no) - 1, max(0, int(unit_no) - 1 - window), -1):
-        t = drafts.get(f"{n:02d}") or drafts.get(str(n)) or drafts.get(n) or ""
-        if isinstance(t, str) and t.strip():
-            prev_texts.append((n, t))
-    if not prev_texts:
-        return []
+    names = set()
+    for v in (st.session_state.get("character_tracker", {}) or {}).values():
+        if isinstance(v, (list, tuple)):
+            names.update(str(x).strip() for x in v if str(x).strip())
+    return cross_unit_repetition(
+        unit_no, text, drafts, window=window, stop_prefixes=tuple(sorted(names))
+    )
 
-    warnings = []
 
-    # ── ① 동일 비유 재사용 — 같은 신체 부위군을 같은 방식으로 다시 쓰는 경우 ──
-    # 같은 뜻의 다른 표기를 하나로 묶는다. 늑골 = 갈비뼈, 뒷목 = 목덜미.
-    synonym_groups = {
-        "갈비뼈/늑골": r"(?:늑골|갈비뼈)",
-        "목덜미/뒷목": r"(?:목덜미|뒷목)",
-        "손끝": r"(?:손끝|손가락 끝)",
-        "등골": r"(?:등골|등이 서늘|등이 차가)",
-        "심장": r"심장",
-        "명치": r"명치",
-    }
-    for label, pat in synonym_groups.items():
-        cur = len(re.findall(pat, text))
-        if cur == 0:
-            continue
-        for n, pt in prev_texts:
-            prev_cnt = len(re.findall(pat, pt))
-            if prev_cnt >= 2 and cur >= 2:
-                warnings.append(
-                    f"🔁 '{label}' — UNIT {n:02d}에서 {prev_cnt}회, "
-                    f"이번 Unit에서 {cur}회. 같은 부위로 감정을 반복 번역하고 있습니다."
-                )
-                break
+def gather_device_ledger(before_unit: int) -> list:
+    """M23 — before_unit 이전 Unit들에서 반복된 동작·비유 목록. (v3.20.0)"""
+    return build_device_ledger(
+        st.session_state.get("unit_drafts", {}) or {}, before_unit=int(before_unit)
+    )
 
-    # ── ② 특징적 어구 재사용 — 5~12자 어구가 앞 Unit에 그대로 있는 경우 ──
-    # 흔한 관용구를 걸러내기 위해 조사·서술어만으로 된 조각은 제외한다.
-    stop = ("그리고", "그러나", "그런데", "하지만", "그래서", "지윤은", "도균은")
-    phrases = set()
-    for m in re.finditer(r"[가-힣]{2,}(?:\s[가-힣]{2,}){1,2}", text):
-        ph = m.group(0)
-        if 6 <= len(ph) <= 14 and not ph.startswith(stop):
-            phrases.add(ph)
-
-    dup = []
-    for n, pt in prev_texts:
-        for ph in phrases:
-            if ph in pt and len(dup) < 6:
-                dup.append((ph, n))
-    if dup:
-        shown = ", ".join(f"'{p}'(UNIT {n:02d})" for p, n in dup[:4])
-        warnings.append(
-            f"🔁 앞 Unit과 겹치는 어구 {len(dup)}건 — {shown}"
-            + (" 외" if len(dup) > 4 else "")
-            + ". 의도한 모티프가 아니면 표현을 바꿔주세요."
-        )
-
-    return warnings
 
 
 def generate_continuity_ledger(unit_no: int, text: str) -> str:
@@ -2942,6 +2460,26 @@ if _prog and _has_work:
             else:
                 st.caption(f"STEP 5에 UNIT {_nu}이(가) 선택되어 있습니다. 아래로 내려가 5-1 버튼을 누르세요.")
 
+        # v3.20.0 — 회차 제목 점검. 부제 누락은 설계안 제목으로 채울 수 있다.
+        # 회차 제목은 메타데이터라 본문 수정이 아니다. 버튼을 눌러야만 바뀐다.
+        try:
+            _ti = check_chapter_title_issues(dict(st.session_state))
+        except Exception:
+            _ti = {"missing": [], "duplicates": []}
+        for _t, _us in _ti.get("duplicates", []):
+            st.warning(
+                f"설계안에서 「{_t}」 제목이 UNIT {', '.join(f'{u:02d}' for u in _us)}에 "
+                "중복됩니다. 목차에서 두 회차가 구별되지 않으니 STEP 6 제목 검토에서 확인하세요."
+            )
+        if _ti.get("missing"):
+            _ml = ", ".join(f"UNIT {k}(설계: 「{bt}」)" for k, bt in _ti["missing"])
+            st.warning(f"회차 제목에 부제가 비어 있습니다 — {_ml}. DOCX에 '[CHAPTER n]'만 나갑니다.")
+            if st.button("설계안 제목으로 부제 채우기", key="fill_missing_titles_btn"):
+                for _k, _bt in _ti["missing"]:
+                    st.session_state["chapter_titles"][_k] = f"[CHAPTER {int(_k)}] — {_bt}"
+                set_status(f"회차 제목 {len(_ti['missing'])}개를 설계안 제목으로 채웠습니다.", "success")
+                st.rerun()
+
 # ─────────────────────────────────────
 # v3.1 STEP 0 · 시나리오 업로드 (선택)
 # ─────────────────────────────────────
@@ -4012,6 +3550,8 @@ def _build_unit_prompt_for(unit_no: int, retry_hint: str = "") -> str:
         food_signature=st.session_state.get("signature_food_opening", True),
         retry_hint=retry_hint,
         continuity_ledger=gather_continuity_ledger(unit_no),
+        # v3.20.0 M23 — 앞 Unit들에 반복된 동작·비유 금지 목록
+        device_ledger=build_device_ledger_block(gather_device_ledger(unit_no)),
     )
 
 
@@ -4715,6 +4255,23 @@ if current_draft:
                     set_status(f"UNIT {selected_unit} 원장을 수정했습니다.", "success")
                     st.rerun()
 
+# v3.20.0 M23 — 반복 장치 원장. 다음 Unit 집필 프롬프트에 금지 목록으로 들어간다.
+if _has_work:
+    try:
+        _dev_rows = gather_device_ledger(14)
+    except Exception:
+        _dev_rows = []
+    if _dev_rows:
+        with st.expander(f"🔁 반복 장치 원장 (M23) — {len(_dev_rows)}개", expanded=False):
+            st.caption(
+                "여러 Unit에 반복된 동작·비유입니다. 새 Unit을 생성할 때 '쓰지 말 것' 목록으로 "
+                "자동 주입됩니다. 설계안이 지정한 모티프는 예외로 다룹니다. 본문은 고치지 않습니다."
+            )
+            st.markdown("\n".join(
+                f"- [{kind}] **{dev}** — UNIT {', '.join(f'{u:02d}' for u in us)}"
+                for dev, kind, us in _dev_rows
+            ))
+
 # 품질 리포트 표시
 qr = st.session_state.get("quality_report", {})
 if qr.get("issues") or qr.get("stats"):
@@ -4734,9 +4291,26 @@ if qr.get("issues") or qr.get("stats"):
         issues = qr.get("issues", [])
         if issues:
             for issue in issues:
-                st.warning(issue)
+                if issue.startswith("ℹ️"):
+                    st.info(issue)
+                else:
+                    st.warning(issue)
         else:
             st.success("✅ 주요 품질 문제 없음")
+        # v3.20.0 — 경고가 가리키는 문장 위치. 원고 전체를 다시 뒤지지 않도록.
+        _sc = qr.get("threshold_scale", 1.0) or 1.0
+        if _sc > 1.0:
+            st.caption(
+                f"이 Unit은 기준 분량(7,000자)보다 길어 '있었다·것이었다·대사 태그·"
+                f"신체 반응·비유' 임계치를 {_sc:.2f}배로 적용했습니다."
+            )
+        _locs = qr.get("locations") or {}
+        if _locs:
+            with st.expander("📍 위치 보기 — 지표별 해당 문장", expanded=False):
+                st.caption("문단 번호는 빈 줄을 뺀 순서입니다. 고칠지 말지는 작가가 판단합니다.")
+                for _k, _rows in _locs.items():
+                    st.markdown(f"**{_k}** · {len(_rows)}곳")
+                    st.markdown("\n".join(f"- {p}문단 — {s}" for p, s in _rows))
 
 # Unit 요약 표시
 summaries = st.session_state.get("unit_summaries", {})

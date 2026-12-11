@@ -134,6 +134,19 @@ PRESENT_ENDING_RE = (
 WINDOW_STRICT_RE = re.compile(r"창밖|창 밖|유리창")
 WINDOW_GLASS_RE = re.compile(r"창|유리")
 
+# v3.20.1 — 문성주 문장체(감각구역 실측) 진단
+# 감정 요약·외모 단정 문장. 출간본에서 작가가 '완벽하지 않다'고 본 유형.
+# 실측: 감각구역 전체(약 5만6천 자)에서 4건(도입부 외모 단정, '감정들이 소용돌이쳤다',
+#       '복잡한 감정이 교차했다', '모두 같은 감정이었다') — 4건 모두 의도한 유형, 오탐 0.
+EMOTION_SUMMARY_RE = re.compile(
+    r"감정(?:들)?이\s?(?:소용돌이|북받|교차|밀려|휘몰아|요동|뒤섞|폭발)"
+    r"|(?:같은|복잡한|묘한|형언할 수 없는) 감정이었다"
+    r"|(?:누구라도|누구든|누구나)[^.!?\n]{0,30}반할"
+)
+# 본문 줄표. 작가 원고는 '[CHAPTER NN] — 제목' 줄에만 쓰고 본문에는 0회.
+EM_DASH_RE = re.compile(r"\u2014")
+EM_DASH_MAX = 3   # Unit당 3회 초과 시 진단(low)
+
 # 임계치 분량 비례 — 이 분량까지는 기준값 그대로.
 THRESHOLD_REF_LENGTH = 7000
 SCALABLE_THRESHOLD_KEYS = ("있었다", "것이었다", "대사태그", "신체반응")
@@ -376,7 +389,9 @@ def analyze_unit_quality(text: str) -> dict:
     # 마지막 줄의 '끝.'은 정상(Unit 12/13)이므로 제외
     if text.strip().endswith("끝.") and stray_end > 0:
         stray_end -= 1
-    cnt_md = len(re.findall(r"\*\*|^#{1,6}\s|^---\s*$", text, re.M))
+    # v3.20.1 — '***' 한 줄은 작가 원고의 장면 전환 표시(감각구역)이므로 세지 않는다.
+    #            굵게 표시(**…**)·헤딩(#)·'---' 줄만 마크다운 잔재로 본다.
+    cnt_md = len(re.findall(r"\*\*[^*\n]+?\*\*|^#{1,6}\s|^---\s*$", text, re.M))
     stats["잔여 마커"] = stray_end + cnt_md
     if stray_end > 0 or cnt_md > 0:
         parts = []
@@ -485,6 +500,8 @@ def analyze_unit_quality(text: str) -> dict:
     # ══════════════════════════════════════════════════════
     # 분량을 채우려고 내면 해석 문단을 덧붙이면 대사가 사라지고
     # '…임을 알았다/깨달았다' 같은 해석 종결이 늘어난다.
+    # ※ v3.20.1 감각구역 실측(이 함수 기준): 챕터별 대사 비중 25~51%, 해석 문장 0~2%.
+    #   하한 5%는 '대사가 거의 사라진 Unit'만 잡는 바닥선이라 그대로 둔다.
     # ※ 잠정 기준 — 작가 코퍼스(시크릿퀸·감각구역) 실측 전까지는
     #   《폭설 산장의 네 여자》 UNIT 01~03(대사 11~15%, 해석 0.7~3.8%)을 참고했다.
     _dlg_ratio, _interp_ratio = dialogue_and_interpretation_ratio(text)
@@ -508,6 +525,27 @@ def analyze_unit_quality(text: str) -> dict:
         violations["해석과잉"] = {
             "count": _interp_ratio, "threshold": SCENE_FIRST_LIMITS["해석최대"], "severity": "low",
         }
+
+    # ══════════════════════════════════════════════════════
+    # v3.20.1 문성주 문장체 — 감정 요약 / 본문 줄표 (진단 전용, low)
+    # ══════════════════════════════════════════════════════
+    cnt_emo = len(EMOTION_SUMMARY_RE.findall(text))
+    stats["감정 요약 문장"] = cnt_emo
+    if cnt_emo > 0:
+        issues.append(
+            f"⚠️ 감정 요약·외모 단정 문장 {cnt_emo}회 — '감정들이 소용돌이쳤다', "
+            f"'누구라도 반할 수밖에' 같은 문장은 행동·대사로 바꾸는 편이 작가 문체에 맞습니다."
+        )
+        violations["감정요약"] = {"count": cnt_emo, "threshold": 0, "severity": "low"}
+    _body_lines = [l for l in text.split("\n") if not l.strip().startswith("[CHAPTER")]
+    cnt_dash = len(EM_DASH_RE.findall("\n".join(_body_lines)))
+    stats["본문 줄표(—)"] = cnt_dash
+    if cnt_dash > EM_DASH_MAX:
+        issues.append(
+            f"⚠️ 본문 줄표(—) {cnt_dash}회 — 작가 원고는 챕터 제목 줄에만 줄표를 씁니다. "
+            f"쉼표나 문장 나누기로 바꾸세요."
+        )
+        violations["줄표"] = {"count": cnt_dash, "threshold": EM_DASH_MAX, "severity": "low"}
 
     # v3.0 신규: 자동 재생성 트리거 판정
     # severity가 "critical" 또는 "high"인 violation이 있으면 재생성 대상
@@ -613,6 +651,7 @@ def _loc_rules():
         ("신체반응", lambda s: bool(BODY_REACTION_RE.search(s))),
         ("계량수치", lambda s: bool(re.search(METRIC_UNIT_RE, narr(s)) or re.search(METRIC_DECIMAL_RE, narr(s)))),
         ("해석 문장", lambda s: bool(INTERPRETIVE_END_RE.search(narr(s).rstrip('.!?…"”\'’ ')))),
+        ("감정 요약", lambda s: bool(EMOTION_SUMMARY_RE.search(s))),
     ]
 
 

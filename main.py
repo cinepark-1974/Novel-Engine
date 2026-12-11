@@ -1103,9 +1103,11 @@ def sanitize_manuscript(text: str, is_final_unit: bool = False) -> tuple:
 
     # ── ① 강조 마크다운 제거 (**bold** / *italic* 감싸기) ──
     #     별표 안의 내용은 그대로 두고 별표만 벗긴다.
-    n_bold = len(re.findall(r"\*\*(.+?)\*\*", out, re.S))
+    #     v3.20.1 — 한 줄 안에서만 벗긴다. 줄을 넘겨 잡으면 '***' 장면 전환 줄과
+    #     다음 굵게 표시 사이의 본문까지 엮여 별표가 엉뚱하게 남았다.
+    n_bold = len(re.findall(r"\*\*([^*\n]+?)\*\*", out))
     if n_bold:
-        out = re.sub(r"\*\*(.+?)\*\*", r"\1", out, flags=re.S)
+        out = re.sub(r"\*\*([^*\n]+?)\*\*", r"\1", out)
         log.append(f"굵게 표시 마크다운 {n_bold}개 제거")
 
     # ── ①-2 기울임 마크다운 제거 (v3.16.3) ──
@@ -1118,9 +1120,11 @@ def sanitize_manuscript(text: str, is_final_unit: bool = False) -> tuple:
         log.append(f"기울임 마크다운 {n_ital}개 제거")
 
     # ── ② 헤딩·수평선 마커 제거 (줄 전체가 마커인 경우만) ──
-    n_hr = len(re.findall(r"^\s*(?:---+|===+|\*\*\*+)\s*$", out, re.M))
+    #     v3.20.1 — '***' 한 줄은 작가 원고의 장면 전환 표시라 남긴다.
+    #     (DOCX 내보내기는 '***'를 장면 전환 여백으로 바꾼다.)
+    n_hr = len(re.findall(r"^\s*(?:---+|===+)\s*$", out, re.M))
     if n_hr:
-        out = re.sub(r"^\s*(?:---+|===+|\*\*\*+)\s*$", "", out, flags=re.M)
+        out = re.sub(r"^\s*(?:---+|===+)\s*$", "", out, flags=re.M)
         log.append(f"수평선 마커 {n_hr}개 제거")
 
     # 헤딩은 [CHAPTER n] 첫 줄을 건드리면 안 되므로 '#' 접두만 벗긴다.
